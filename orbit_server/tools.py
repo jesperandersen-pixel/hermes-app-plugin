@@ -77,7 +77,7 @@ def save_note(args: dict, **_) -> str:
             clip=args.get("clip"), source="direct" if room["member_id"] else "staff")
     except (NotHere, ApiError) as err:
         return _result({"error": str(getattr(err, "message", err))})
-    return _result({"saved": note, "receipt": f"Noteret til staben · {note['subject']['label']}"})
+    return _result({"saved": note, "receipt": f"Saved for the staff · {note['subject']['label']}"})
 
 
 def find_notes(args: dict, **_) -> str:
@@ -125,7 +125,7 @@ SAVE_NOTE = {
         "(no number and team, or two possible players), ask the coach first and save afterwards. A "
         "suggestion, a question or a disagreement is not a decision: save it with that kind. Never "
         "overwrite: a correction is a new note of kind correction. After saving, tell the coach the "
-        "receipt you get back, e.g. 'Noteret til staben · #9'. The coach and the staff come from the "
+        "receipt you get back, e.g. 'Saved for the staff · #9', in the language of the conversation. The coach and the staff come from the "
         "conversation; you never set them."),
     "parameters": {
         "type": "object",
