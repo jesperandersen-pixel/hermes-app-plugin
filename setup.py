@@ -24,6 +24,7 @@ import platform
 import socket
 import stat
 import sys
+import time
 import urllib.request
 from pathlib import Path
 from typing import Callable, Optional
@@ -141,9 +142,16 @@ def _sha256(path: Path) -> str:
 
 def _download(url: str, to: Path) -> None:
     request = urllib.request.Request(url, headers={"User-Agent": "hermes-app-setup"})
-    with urllib.request.urlopen(request, timeout=60) as response, open(to, "wb") as out:  # noqa: S310
-        while block := response.read(1 << 20):
-            out.write(block)
+    for attempt in (1, 2, 3):
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response, open(to, "wb") as out:  # noqa: S310
+                while block := response.read(1 << 20):
+                    out.write(block)
+            return
+        except OSError:  # the release's files can be briefly out of reach
+            if attempt == 3:
+                raise
+            time.sleep(2 * attempt)
 
 
 def fetch_tunnel(to: Path, manifest: Optional[dict] = None,
