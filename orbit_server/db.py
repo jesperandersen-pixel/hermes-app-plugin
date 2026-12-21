@@ -1,0 +1,245 @@
+"""SQLite storage. Plain SQL, one connection, no ORM.
+
+All access happens on the event loop thread and each call is sub-millisecond
+at family scale, so the calls are synchronous. The lock is there in case a
+caller ever runs in a worker thread.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import threading
+import uuid
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any, Iterator
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    age_tier    TEXT NOT NULL CHECK (age_tier IN ('minor', 'adult')),
+    role        TEXT NOT NULL CHECK (role IN ('member', 'admin')),
+    created_at  TEXT NOT NULL,
+    disabled_at TEXT,
+    CHECK (NOT (role = 'admin' AND age_tier = 'minor'))
+);
+
+-- Which configured agent serves the user. The name refers to the agents file;
+-- URLs and keys are never stored in the database.
+CREATE TABLE IF NOT EXISTS agent_bindings (
+    user_id    TEXT PRIMARY KEY REFERENCES users(id),
+    agent_name TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+-- The conversation where an agent's own messages to a person land (scheduled
+-- tasks delivered to the app channel's home chat), and that chat's id.
+CREATE TABLE IF NOT EXISTS agent_homes (
+    user_id         TEXT NOT NULL REFERENCES users(id),
+    agent_name      TEXT NOT NULL,
+    chat_id         TEXT NOT NULL,
+    conversation_id TEXT NOT NULL UNIQUE REFERENCES conversations(id),
+    PRIMARY KEY (user_id, agent_name, chat_id)
+);
+
+-- Other agents the user may also talk to, besides their own (agent_bindings):
+-- an existing Hermes the server only points at. One person per agent.
+CREATE TABLE IF NOT EXISTS agent_links (
+    user_id    TEXT NOT NULL REFERENCES users(id),
+    agent_name TEXT NOT NULL UNIQUE,
+    added_at   TEXT NOT NULL,
+    PRIMARY KEY (user_id, agent_name)
+);
+
+-- A Hermes a user added from the app. The key is in a file beside the
+-- database, never here. Who may talk to it is in agent_links.
+CREATE TABLE IF NOT EXISTS added_agents (
+    name       TEXT PRIMARY KEY,
+    user_id    TEXT NOT NULL REFERENCES users(id),
+    title      TEXT NOT NULL,
+    base_url   TEXT NOT NULL,
+    key_file   TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pairing_codes (
+    id         TEXT PRIMARY KEY,
+    user_id    TEXT NOT NULL REFERENCES users(id),
+    code_hash  TEXT NOT NULL UNIQUE,
+    created_by TEXT REFERENCES users(id),
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    used_at    TEXT
+);
+
+CREATE TABLE IF NOT EXISTS devices (
+    id           TEXT PRIMARY KEY,
+    user_id      TEXT NOT NULL REFERENCES users(id),
+    name         TEXT NOT NULL,
+    token_hash   TEXT NOT NULL UNIQUE,
+    push_token   TEXT,
+    created_at   TEXT NOT NULL,
+    last_seen_at TEXT,
+    revoked_at   TEXT
+);
+CREATE INDEX IF NOT EXISTS devices_user ON devices(user_id);
+
+CREATE TABLE IF NOT EXISTS conversations (
+    id         TEXT PRIMARY KEY,
+    user_id    TEXT NOT NULL REFERENCES users(id),
+    title      TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS conversations_user ON conversations(user_id, updated_at);
+
+CREATE TABLE IF NOT EXISTS messages (
+    seq             INTEGER PRIMARY KEY AUTOINCREMENT,
+    id              TEXT NOT NULL UNIQUE,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id),
+    user_id         TEXT NOT NULL REFERENCES users(id),
+    role            TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+    content         TEXT NOT NULL,
+    status          TEXT NOT NULL CHECK (status IN ('complete', 'streaming', 'failed', 'cancelled')),
+    error_code      TEXT,
+    created_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS messages_conversation ON messages(conversation_id, seq);
+
+CREATE TABLE IF NOT EXISTS attachments (
+    id          TEXT PRIMARY KEY,
+    user_id     TEXT NOT NULL REFERENCES users(id),
+    message_id  TEXT REFERENCES messages(id),
+    filename    TEXT NOT NULL,
+    media_type  TEXT NOT NULL,
+    size_bytes  INTEGER NOT NULL,
+    sha256      TEXT NOT NULL,
+    stored_name TEXT NOT NULL,
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS attachments_message ON attachments(message_id);
+
+CREATE TABLE IF NOT EXISTS approvals (
+    id            TEXT PRIMARY KEY,
+    requester_id  TEXT NOT NULL REFERENCES users(id),
+    kind          TEXT NOT NULL CHECK (kind IN ('mcp_access', 'scheduled_job')),
+    title         TEXT NOT NULL,
+    details       TEXT NOT NULL,
+    status        TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected', 'cancelled')),
+    auto_approved INTEGER NOT NULL DEFAULT 0,
+    decided_by    TEXT REFERENCES users(id),
+    decided_at    TEXT,
+    decision_note TEXT,
+    created_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS approvals_status ON approvals(status, created_at);
+
+-- When each scheduled task last ran, as the server last saw it, so a new run
+-- is announced once.
+CREATE TABLE IF NOT EXISTS task_runs_seen (
+    user_id     TEXT NOT NULL REFERENCES users(id),
+    task_id     TEXT NOT NULL,
+    last_run_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, task_id)
+);
+
+CREATE TABLE IF NOT EXISTS push_queue (
+    id         TEXT PRIMARY KEY,
+    user_id    TEXT NOT NULL REFERENCES users(id),
+    kind       TEXT NOT NULL,
+    title      TEXT NOT NULL,
+    body       TEXT NOT NULL,
+    payload    TEXT NOT NULL,
+    status     TEXT NOT NULL CHECK (status IN ('queued', 'sent', 'failed')),
+    provider   TEXT,
+    attempts   INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    sent_at    TEXT
+);
+CREATE INDEX IF NOT EXISTS push_queue_status ON push_queue(status, created_at);
+
+-- WireGuard peers. Only the public key is kept; the private key leaves the
+-- server once, inside the pairing link.
+CREATE TABLE IF NOT EXISTS vpn_peers (
+    id              TEXT PRIMARY KEY,
+    public_key      TEXT NOT NULL UNIQUE,
+    address         TEXT NOT NULL,
+    pairing_code_id TEXT REFERENCES pairing_codes(id),
+    device_id       TEXT REFERENCES devices(id),
+    created_at      TEXT NOT NULL,
+    expires_at      TEXT NOT NULL,
+    removed_at      TEXT
+);
+CREATE INDEX IF NOT EXISTS vpn_peers_live ON vpn_peers(removed_at, address);
+"""
+
+SCHEMA_VERSION = 1
+
+
+def new_id() -> str:
+    return uuid.uuid4().hex
+
+
+def now_iso(offset_seconds: float = 0) -> str:
+    """UTC timestamp in a fixed-width format, so strings compare like times."""
+    t = datetime.now(UTC) + timedelta(seconds=offset_seconds)
+    return t.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+class Database:
+    def __init__(self, path: Path | str):
+        if path != ":memory:":
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
+        self._conn.row_factory = sqlite3.Row
+        self._lock = threading.RLock()
+        # Case-blind comparison that also knows æ, ø and å (SQLite's own
+        # lower() only knows A-Z).
+        self._conn.create_function("fold", 1, lambda v: v.casefold() if isinstance(v, str) else v, deterministic=True)
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA foreign_keys=ON")
+        self._conn.executescript(SCHEMA)
+        # Which agent a conversation is with. NULL is the user's own agent.
+        if "agent_name" not in {r["name"] for r in self._conn.execute("PRAGMA table_info(conversations)")}:
+            self._conn.execute("ALTER TABLE conversations ADD COLUMN agent_name TEXT")
+        # An added agent can talk through its app channel (an address on the
+        # same machine as its API, set by an admin).
+        if "channel_url" not in {r["name"] for r in self._conn.execute("PRAGMA table_info(added_agents)")}:
+            self._conn.execute("ALTER TABLE added_agents ADD COLUMN channel_url TEXT")
+        # Which pairing code a device came in with, so its tunnel access can
+        # be found again (the app plugin's own entrance).
+        if "pairing_code_id" not in {r["name"] for r in self._conn.execute("PRAGMA table_info(devices)")}:
+            self._conn.execute("ALTER TABLE devices ADD COLUMN pairing_code_id TEXT")
+        self._conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+
+    def execute(self, sql: str, params: tuple | dict = ()) -> sqlite3.Cursor:
+        with self._lock:
+            return self._conn.execute(sql, params)
+
+    def one(self, sql: str, params: tuple | dict = ()) -> sqlite3.Row | None:
+        return self.execute(sql, params).fetchone()
+
+    def all(self, sql: str, params: tuple | dict = ()) -> list[sqlite3.Row]:
+        return self.execute(sql, params).fetchall()
+
+    def scalar(self, sql: str, params: tuple | dict = ()) -> Any:
+        row = self.one(sql, params)
+        return row[0] if row else None
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+            self._conn.execute("COMMIT")
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()

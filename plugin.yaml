@@ -1,0 +1,23 @@
+name: app
+label: App
+kind: platform
+version: 0.3.0
+description: >
+  The phone app as a Hermes channel. A small HTTP server takes the person's
+  messages in and streams what Hermes sends back as events, so the app is a
+  channel like Telegram: replies, notes, tool progress, files, and messages
+  the agent sends on its own (scheduled tasks, send_message).
+author: Orbit
+optional_env:
+  - name: APP_PORT
+    description: "Port of the app channel's HTTP server (default 8650)"
+    password: false
+  - name: APP_HOST
+    description: "Address it binds (default 127.0.0.1)"
+    password: false
+  - name: APP_KEY
+    description: "Bearer key the app's server must send (default: API_SERVER_KEY)"
+    password: true
+  - name: APP_HOME_CHANNEL
+    description: "Chat that scheduled tasks deliver to (default: home)"
+    password: false
