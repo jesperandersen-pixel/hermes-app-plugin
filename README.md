@@ -49,3 +49,9 @@ All are written by `hermes app setup`; change them in `.env`.
 | `APP_VPN_ENDPOINT` | `host:port` phones dial |
 | `APP_VPN_BINARY` | Your own build of the tunnel program, instead of the fetched one |
 | `APP_PUSH_RELAY_URL`, `APP_PUSH_RELAY_KEY` | A push relay, for notifications |
+
+## License
+
+MIT, see `LICENSE`. The tunnel program in the releases is built with
+[wireguard-go](https://git.zx2c4.com/wireguard-go/) (MIT) and gVisor's
+network stack (Apache 2.0).
