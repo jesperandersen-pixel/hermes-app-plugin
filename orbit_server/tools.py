@@ -51,10 +51,14 @@ def where() -> tuple[Database, dict, str, Path | None]:
     if db is None:
         db = _dbs[s.db_path] = Database(s.db_path)
     room = db.one("SELECT * FROM rooms WHERE id = ?", (chat[len(CHAT_PREFIX):],))
+    if room is not None and room["member_id"] is not None:
+        # A direct room: only its member posts there (the API checks), and
+        # the channel sends its turns as a DM without the member's id.
+        member = room["member_id"]
     in_staff = room is not None and db.scalar(
         "SELECT 1 FROM staff_members WHERE staff_id = ? AND user_id = ? AND removed_at IS NULL",
         (room["staff_id"], member))
-    if not in_staff or (room["member_id"] is not None and room["member_id"] != member):
+    if not in_staff:
         raise NotHere("This conversation is not one of a staff member's.")
     return db, room, member, s.library_dir
 
