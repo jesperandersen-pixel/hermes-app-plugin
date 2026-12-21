@@ -224,6 +224,25 @@ CREATE TABLE IF NOT EXISTS room_messages (
 );
 CREATE INDEX IF NOT EXISTS room_messages_room ON room_messages(room_id, rev);
 
+-- What a coach told the staff's agent about a player, a team or a match,
+-- saved by the agent with the coach taken from the conversation (never from
+-- the text). Never changed: a correction is a new note.
+CREATE TABLE IF NOT EXISTS staff_notes (
+    id            TEXT PRIMARY KEY,
+    staff_id      TEXT NOT NULL REFERENCES staffs(id),
+    author_id     TEXT NOT NULL REFERENCES users(id),
+    subject_type  TEXT NOT NULL CHECK (subject_type IN ('player', 'team', 'match', 'other')),
+    subject_id    TEXT,
+    subject_label TEXT NOT NULL,
+    kind          TEXT NOT NULL,
+    text          TEXT NOT NULL,
+    match_id      TEXT,
+    clip          TEXT,
+    source        TEXT NOT NULL CHECK (source IN ('direct', 'staff')),
+    created_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS staff_notes_subject ON staff_notes(staff_id, subject_id, created_at);
+
 CREATE TABLE IF NOT EXISTS room_revs (
     id  INTEGER PRIMARY KEY CHECK (id = 1),
     rev INTEGER NOT NULL
@@ -272,6 +291,11 @@ class Database:
         # rooms, the staff's library and their own devices).
         if "scope" not in {r["name"] for r in self._conn.execute("PRAGMA table_info(users)")}:
             self._conn.execute("ALTER TABLE users ADD COLUMN scope TEXT NOT NULL DEFAULT 'own'")
+        # A direct room belongs to one member of the staff: only they open it.
+        if "member_id" not in {r["name"] for r in self._conn.execute("PRAGMA table_info(rooms)")}:
+            self._conn.execute("ALTER TABLE rooms ADD COLUMN member_id TEXT REFERENCES users(id)")
+        self._conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS rooms_direct ON rooms(staff_id, member_id)"
+                           " WHERE member_id IS NOT NULL")
         self._conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     def execute(self, sql: str, params: tuple | dict = ()) -> sqlite3.Cursor:

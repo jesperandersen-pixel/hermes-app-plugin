@@ -59,6 +59,7 @@ async def staffs(request: Request, auth: Auth) -> list[dict]:
 
 def _room(r) -> dict:
     return {"id": r["id"], "staff_id": r["staff_id"], "title": r["title"], "match_id": r["match_id"],
+            "kind": "direct" if r["member_id"] else "staff",
             "created_at": r["created_at"], "updated_at": r["updated_at"]}
 
 
@@ -71,6 +72,11 @@ class CreateRoom(BaseModel):
     staff_id: str
     title: str = Field(min_length=1, max_length=200)
     match_id: str | None = Field(default=None, max_length=100)
+
+
+@router.get("/staffs/{staff_id}/direct", summary="My own conversation with the agent in this staff")
+async def direct_room(staff_id: str, request: Request, auth: Auth) -> dict:
+    return _room(_rooms(request).direct(auth.user_id, staff_id))
 
 
 @router.post("/rooms", status_code=201, summary="A new room for one of my staffs")

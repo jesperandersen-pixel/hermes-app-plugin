@@ -469,9 +469,25 @@ def register(ctx):
         if key in known:
             kwargs[key] = value
     ctx.register_platform(**kwargs)
+    _register_tools(ctx)
     if hasattr(ctx, "register_cli_command"):
         ctx.register_cli_command(name=NAME, help="The phone app: set it up, pair a phone, tidy its access",
                                  setup_fn=_cli_setup, handler_fn=_cli)
+
+
+def _register_tools(ctx) -> None:
+    """The staff tools (notes, library) for agents with rooms; see
+    orbit_server/tools.py. They refuse outside a staff conversation."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if not os.path.isdir(os.path.join(here, "orbit_server")):
+        return
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    try:
+        from orbit_server import tools
+        tools.register(ctx)
+    except Exception:  # never stop the channel for the tools
+        logger.exception("app: the staff tools could not be registered")
 
 
 def _cli_setup(subparser) -> None:

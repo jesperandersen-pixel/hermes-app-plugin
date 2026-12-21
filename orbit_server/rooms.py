@@ -6,7 +6,12 @@ message to Hermes as a group message with the sender's id and name, and
 Hermes, with `group_sessions_per_user: false`, keeps one history for the
 room and writes `[Name]` in front of each message itself.
 
-The agent answers only when a message is addressed to it (an explicit
+A direct room is one member's own conversation with the agent (one per
+member and staff): only that member opens it, the agent answers every
+message, and it is its own Hermes session, so nothing said there reaches
+the staff's room or another member's.
+
+In the staff's room the agent answers only when a message is addressed to it (an explicit
 `to_agent`, or its name in the text), the way Hermes' own adapters do with
 `require_mention`. What was said in between is kept here without a turn and
 given to Hermes with the next addressed message as `channel_context`, as
@@ -64,11 +69,28 @@ class RoomService:
         )
 
     def room_for(self, user_id: str, room_id: str):
-        """The room, if the person is in its staff. Anyone else is told it
-        does not exist."""
+        """The room, if the person is in its staff and, for a direct room,
+        is its member. Anyone else is told it does not exist."""
         room = self._db.one("SELECT * FROM rooms WHERE id = ?", (room_id,))
-        if room is None or self.membership(user_id, room["staff_id"]) is None:
+        if room is None or self.membership(user_id, room["staff_id"]) is None \
+                or (room["member_id"] is not None and room["member_id"] != user_id):
             raise not_found("Room")
+        return room
+
+    def direct(self, user_id: str, staff_id: str):
+        """The member's own conversation with the agent in this staff, made
+        the first time it is asked for."""
+        if self.membership(user_id, staff_id) is None:
+            raise not_found("Staff")
+        room = self._db.one("SELECT * FROM rooms WHERE staff_id = ? AND member_id = ?", (staff_id, user_id))
+        if room is None:
+            now = now_iso()
+            self._db.execute(
+                "INSERT OR IGNORE INTO rooms (id, staff_id, title, match_id, member_id, created_at, updated_at)"
+                " VALUES (?, ?, ?, NULL, ?, ?, ?)",
+                (new_id(), staff_id, "Bobby", user_id, now, now),
+            )
+            room = self._db.one("SELECT * FROM rooms WHERE staff_id = ? AND member_id = ?", (staff_id, user_id))
         return room
 
     def staffs_of(self, user_id: str) -> list:
@@ -81,7 +103,7 @@ class RoomService:
     def rooms_of(self, user_id: str) -> list:
         return self._db.all(
             "SELECT r.* FROM rooms r JOIN staff_members m ON m.staff_id = r.staff_id"
-            " WHERE m.user_id = ? AND m.removed_at IS NULL ORDER BY r.updated_at DESC",
+            " WHERE m.user_id = ? AND m.removed_at IS NULL AND r.member_id IS NULL ORDER BY r.updated_at DESC",
             (user_id,),
         )
 
@@ -193,7 +215,8 @@ class RoomService:
         if not key or len(key) > 100:
             raise ApiError(422, "validation_error", "Give an idempotency_key of at most 100 characters")
         # `plain`: a line the app writes itself, never a turn for the agent.
-        to_agent = False if plain else (to_agent or self.addressed(text))
+        # In a direct room every message is to the agent.
+        to_agent = False if plain else (to_agent or room["member_id"] is not None or self.addressed(text))
         message_id, now = new_id(), now_iso()
         with self._db.transaction():
             existing = self._db.scalar(
@@ -286,6 +309,7 @@ class RoomService:
     async def _turn(self, room_id: str, trigger_id: str) -> None:
         trigger = self.message(trigger_id)
         sender = self._db.one("SELECT id, name FROM users WHERE id = ?", (trigger["sender"]["id"],))
+        direct = self._db.scalar("SELECT member_id FROM rooms WHERE id = ?", (room_id,)) is not None
         reply_id, now = new_id(), now_iso()
         with self._db.transaction():
             self._db.execute(
@@ -296,8 +320,8 @@ class RoomService:
         self._changed(room_id)
         request = AgentRequest(
             user_id=sender["id"], conversation_id=room_id, chat_id=chat_id(room_id), text=trigger["content"],
-            chat_type="group", sender_id=sender["id"], sender_name=sender["name"],
-            channel_context=self.context_for(room_id, trigger),
+            chat_type="dm" if direct else "group", sender_id=sender["id"], sender_name=sender["name"],
+            channel_context=None if direct else self.context_for(room_id, trigger),
         )
         parts: list[str] = []
         note, status = "", "complete"
