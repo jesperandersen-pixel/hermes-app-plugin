@@ -5,7 +5,8 @@ It does what otherwise is done by hand after `hermes plugins install`:
 - picks free ports and writes the plugin's settings to the Hermes `.env`
   (only the ones that are missing; nothing already there is changed),
 - finds the address phones dial (this machine's public address, or
-  `--endpoint`),
+  `--endpoint`), or joins the entrance another agent on this machine already
+  has, so that no new port has to be opened,
 - fetches the tunnel program for this machine and checks it against the
   checksum in `tunnel.json`,
 
@@ -154,6 +155,14 @@ def _download(url: str, to: Path) -> None:
             time.sleep(2 * attempt)
 
 
+def siblings(vpn) -> list[dict[str, str]]:
+    """The settings of the other agents of this Hermes (the root and its
+    profiles), so their ports are not taken twice."""
+    root, here = vpn.root_home(), vpn.hermes_home()
+    homes = [root] + sorted(p for p in (root / "profiles").glob("*") if p.is_dir())
+    return [read_env(h / ".env") for h in homes if h != here]
+
+
 def fetch_tunnel(to: Path, manifest: Optional[dict] = None,
                  download: Callable[[str, Path], None] = _download) -> Path:
     """Puts the tunnel program for this machine at `to`. What is fetched must
@@ -196,10 +205,36 @@ def run(home: Path, vpn, endpoint: str = "", port: Optional[int] = None,
     def setting(name: str) -> str:
         return new.get(name) or have.get(name) or ""
 
+    for name in ("APP_VPN_BINARY", "APP_VPN_HOME"):
+        if setting(name):
+            os.environ.setdefault(name, setting(name))
+    others = siblings(vpn)
+    taken = tuple(int(o[name]) for o in others for name in ("APP_PORT", "APP_API_PORT")
+                  if o.get(name, "").isdigit())
+
     if not setting("APP_PORT"):
-        new["APP_PORT"] = str(free_port(FIRST_PORT))
+        new["APP_PORT"] = str(free_port(FIRST_PORT, taken=taken))
     if not setting("APP_API_PORT"):
-        new["APP_API_PORT"] = str(free_port(FIRST_API_PORT, taken=(int(setting("APP_PORT")),)))
+        new["APP_API_PORT"] = str(free_port(FIRST_API_PORT, taken=taken + (int(setting("APP_PORT")),)))
+    os.environ["APP_API_PORT"] = setting("APP_API_PORT")
+
+    # The entrance. One that is already on this machine is joined: same port,
+    # same address, nothing new to open.
+    there = vpn.entrance() if vpn.shared() else {}
+    if not there and vpn.shared() and vpn.home() != vpn.own_home():
+        # An agent set up before entrances were shared owns the shared folder:
+        # the root profile. Its settings are the entrance's.
+        owner = read_env(vpn.root_home() / ".env")
+        if (vpn.home() / "server.key").exists() and owner.get("APP_VPN_PORT") and owner.get("APP_VPN_ENDPOINT"):
+            there = {"port": int(owner["APP_VPN_PORT"]), "endpoint": owner["APP_VPN_ENDPOINT"]}
+            if owner.get("APP_API_PORT", "").isdigit():
+                vpn.stamp_unowned(int(owner["APP_API_PORT"]))
+    joined = bool(there) and not setting("APP_VPN_PORT")
+    if joined:
+        if port and port != int(there["port"]):
+            raise SetupError(f"this machine's entrance is already on UDP {there['port']}; leave --port out")
+        new["APP_VPN_PORT"] = str(there["port"])
+        new["APP_VPN_ENDPOINT"] = str(there["endpoint"])
     if not setting("APP_VPN_PORT"):
         new["APP_VPN_PORT"] = str(port or free_port(FIRST_VPN_PORT, socket.SOCK_DGRAM))
     elif port and int(setting("APP_VPN_PORT")) != port:
@@ -211,15 +246,17 @@ def run(home: Path, vpn, endpoint: str = "", port: Optional[int] = None,
         raise SetupError(f".env already has APP_VPN_ENDPOINT={setting('APP_VPN_ENDPOINT')}; change it there")
 
     # The program: one that is already there (APP_VPN_BINARY, the PATH) is
-    # kept; else the ready-made one is fetched into the Hermes home.
-    for name in ("APP_VPN_BINARY", "APP_VPN_HOME"):
-        if setting(name):
-            os.environ.setdefault(name, setting(name))
+    # kept; else the ready-made one is fetched into the entrance's folder,
+    # also when the one fetched earlier is an older release.
     program = vpn.binary()
+    place = vpn.home() / "bin" / "orbit-vpn"
     fetched = False
-    if not os.access(program, os.X_OK):
-        program = fetch_tunnel(vpn.home() / "bin" / "orbit-vpn", download=download)
-        fetched = True
+    if not os.access(program, os.X_OK) or program == place:
+        before = _sha256(place) if place.exists() else ""
+        program = fetch_tunnel(place, download=download)
+        fetched = _sha256(place) != before
+    if vpn.shared() and not vpn.entrance():
+        vpn.write_entrance(listen, setting("APP_VPN_ENDPOINT"))
 
     append_env(env_path, new)
 
@@ -231,11 +268,22 @@ def run(home: Path, vpn, endpoint: str = "", port: Optional[int] = None,
     print(f"  tunnel program: {program}" + (" (fetched and checked)" if fetched else ""), file=out)
     print("", file=out)
     print("What is left:", file=out)
-    print(f"  1. Open UDP port {outside} from the internet to this machine"
-          + (f" (it leads to UDP {listen} here)." if outside != str(listen) else "."), file=out)
-    if Path("/.dockerenv").exists():
-        print(f"     In Docker the container must publish it too:  - \"{outside}:{listen}/udp\"", file=out)
-    print("  2. Restart the gateway:  hermes gateway restart", file=out)
-    print("  3. Show the code to scan:  hermes app pair --name <what the app calls this agent>", file=out)
+    step = 1
+    if joined:
+        print(f"  This machine already has an entrance on UDP {outside}: there is no port to open.", file=out)
+        if not vpn.can_share(program):
+            print("  The tunnel program here is from before agents shared an entrance; fetch the new one first.",
+                  file=out)
+    else:
+        print(f"  {step}. Open UDP port {outside} from the internet to this machine"
+              + (f" (it leads to UDP {listen} here)." if outside != str(listen) else "."), file=out)
+        if Path("/.dockerenv").exists():
+            print(f"     In Docker the container must publish it too:  - \"{outside}:{listen}/udp\"", file=out)
+        step += 1
+    print(f"  {step}. Restart this agent's gateway:  hermes gateway restart", file=out)
+    if joined or fetched and len(siblings(vpn)) > 0:
+        print("     Agents on this machine that were set up before plugin 0.4 share the entrance once they\n"
+              "     are updated (hermes plugins update app) and their gateways restarted.", file=out)
+    print(f"  {step + 1}. Show the code to scan:  hermes app pair --name <what the app calls this agent>", file=out)
     print(f"\nPhones will dial {public}.", file=out)
     return new

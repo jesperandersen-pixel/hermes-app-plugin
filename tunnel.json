@@ -1,11 +1,11 @@
 {
  "comment": "The ready-made tunnel programs `hermes app setup` fetches, built from vpn/ by vpn/release.sh. A fetched file must match its checksum.",
- "release": "tunnel-1",
- "url": "https://github.com/jesperandersen-pixel/hermes-app-plugin/releases/download/tunnel-1",
+ "release": "tunnel-2",
+ "url": "https://github.com/jesperandersen-pixel/hermes-app-plugin/releases/download/tunnel-2",
  "sha256": {
-  "darwin-amd64": "57e34700e8b829a9fc89fff83a2665d7d1bc57ef0cef2239f065082b2724c128",
-  "darwin-arm64": "55ea8e658086135e3481d886dc6690902fe6389b0848295ec19ce65525491d04",
-  "linux-amd64": "a687f40d6b16d936a441ad992884414bd04974579cbf14c33e1e5a151bd9ad00",
-  "linux-arm64": "286f34d74f4810b95113c8e63e1a6c1bb6172f130b76eead034074af8607b804"
+  "darwin-amd64": "c942e487c4db0beeb352db8ae32b7c195392f3bcc999957e30b125e359d5377f",
+  "darwin-arm64": "5bb20bae41e6f73b4cc9195ff270f5739d7b2abb392234290d03419600bf3e4e",
+  "linux-amd64": "5789e746db1e41e4798122a37b3587674800b72e02fde78937d738fa3b315326",
+  "linux-arm64": "ec92597e39bc3a3ccdccbf493f97666b617af32bf1ea97bb58109775bca79505"
  }
 }
