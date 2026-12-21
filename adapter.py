@@ -60,6 +60,15 @@ from gateway.platforms.event import MessageEvent, MessageType
 
 from . import vpn as _vpn
 
+# What this Hermes' MessageEvent takes: channel_context came with group
+# backfill; an older Hermes gets the room's messages without it.
+try:
+    _EVENT_FIELDS = {f.name for f in dataclasses.fields(MessageEvent)}
+except TypeError:
+    import inspect
+
+    _EVENT_FIELDS = set(inspect.signature(MessageEvent).parameters)
+
 logger = logging.getLogger(__name__)
 
 NAME = "app"
@@ -223,13 +232,23 @@ class AppAdapter(BasePlatformAdapter):
                 kind = MessageType.VOICE  # a voice message: Hermes transcribes it, as on Telegram
             else:
                 kind = MessageType.DOCUMENT
+        # A room (several people, one session) comes as a group chat with the
+        # sender's id and name, as from Hermes' other group channels; what was
+        # said there without addressing the agent comes as channel_context.
+        # Without these fields a message is the owner's, as before.
+        group = body.get("chat_type") == "group"
         source = self.build_source(
-            chat_id=chat_id, chat_name=str(body.get("chat_name") or chat_id), chat_type="dm",
-            user_id="owner", user_name=str(body.get("user_name") or "Owner"))
+            chat_id=chat_id, chat_name=str(body.get("chat_name") or chat_id), chat_type="group" if group else "dm",
+            user_id=str(body.get("user_id") or "member") if group else "owner",
+            user_name=str(body.get("user_name") or ("Member" if group else "Owner")))
         message_id = uuid.uuid4().hex
+        extra: dict[str, Any] = {}
+        context = str(body.get("channel_context") or "").strip()
+        if group and context and "channel_context" in _EVENT_FIELDS:
+            extra["channel_context"] = context
         event = MessageEvent(
             text=text, message_type=kind, source=source, message_id=message_id,
-            timestamp=datetime.datetime.now(), media_urls=media_urls, media_types=media_types)
+            timestamp=datetime.datetime.now(), media_urls=media_urls, media_types=media_types, **extra)
         seq = self._seq
         asyncio.create_task(self.handle_message(event))
         return web.json_response({"accepted": True, "message_id": message_id, "seq": seq}, status=202)
@@ -246,8 +265,9 @@ class AppAdapter(BasePlatformAdapter):
         store = getattr(self, "_session_store", None)
         if store is None:
             return web.json_response({"error": "no_sessions"}, status=503)
-        source = self.build_source(chat_id=chat_id, chat_name=chat_id, chat_type="dm",
-                                   user_id="owner", user_name="Owner")
+        group = chat_id.startswith("room-")
+        source = self.build_source(chat_id=chat_id, chat_name=chat_id, chat_type="group" if group else "dm",
+                                   user_id="member" if group else "owner", user_name="Owner")
         key = self._source_session_key(source)
         old = store.peek_session_id(key)
         if not old:
@@ -466,7 +486,23 @@ def _cli_setup(subparser) -> None:
     pair = subs.add_parser("pair", help="show a pairing code (a QR code) for the owner's phone")
     pair.add_argument("--name", default="", help="what the app calls this Hermes")
     pair.add_argument("--link", action="store_true", help="print the link instead of a QR code")
+    pair.add_argument("--member", default="", help="pair a staff member (APP_FEATURES=rooms) instead of the owner")
+    pair.add_argument("--staff", default="", help="the member's staff (lowercase, dashes)")
+    pair.add_argument("--role", default="staff", choices=("coach", "staff"))
     subs.add_parser("tidy", help="remove the tunnel access of phones that can no longer use it")
+    subs.add_parser("members", help="list staffs, members and rooms (APP_FEATURES=rooms)")
+    remove = subs.add_parser("member-remove", help="take a member out of a staff")
+    remove.add_argument("--staff", required=True)
+    remove.add_argument("--member", required=True)
+    room = subs.add_parser("room-add", help="a new room for a staff")
+    room.add_argument("--staff", required=True)
+    room.add_argument("--title", required=True)
+    room.add_argument("--match", default=None)
+    lib = subs.add_parser("library-add", help="a new version of a library item from a JSON file (APP_FEATURES=library)")
+    lib.add_argument("--staff", required=True)
+    lib.add_argument("--item", required=True)
+    lib.add_argument("--file", required=True)
+    lib.add_argument("--by", default="")
     subparser.set_defaults(func=_cli)
 
 
@@ -482,11 +518,24 @@ def _cli(args) -> None:
         return
     if command == "pair":
         argv = ["pair", "--name", args.name] + (["--link"] if args.link else ["--qr"])
+        if getattr(args, "member", ""):
+            argv += ["--member", args.member, "--staff", args.staff, "--role", args.role]
     elif command == "tidy":
         argv = ["tidy"]
+    elif command == "members":
+        argv = ["members"]
+    elif command == "member-remove":
+        argv = ["member-remove", "--staff", args.staff, "--member", args.member]
+    elif command == "room-add":
+        argv = ["room-add", "--staff", args.staff, "--title", args.title] + (["--match", args.match] if args.match else [])
+    elif command == "library-add":
+        argv = ["library-add", "--staff", args.staff, "--item", args.item, "--file", args.file, "--by", args.by]
     else:
         print("Usage: hermes app setup [--endpoint HOST] [--port N] | "
-              "hermes app pair [--name NAME] [--link] | hermes app tidy")
+              "hermes app pair [--name NAME] [--link] [--member NAME --staff STAFF --role coach|staff] | "
+              "hermes app tidy | hermes app members | hermes app member-remove --staff S --member NAME | "
+              "hermes app room-add --staff S --title T [--match ID] | "
+              "hermes app library-add --staff S --item ID --file F.json")
         return
     try:
         embedded.main(argv)

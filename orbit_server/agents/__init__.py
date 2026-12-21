@@ -212,6 +212,14 @@ class AgentRegistry:
             self._agents[name] = build_agent(self._config(name), self._settings)
         return self._agents[name]
 
+    def named(self, name: str) -> Agent:
+        """An agent by its name, for what belongs to no one person (rooms)."""
+        if name not in self.names():
+            raise ApiError(503, "agent_not_configured", "No agent is set up for rooms")
+        if name not in self._agents:
+            self._agents[name] = build_agent(self._config(name), self._settings)
+        return self._agents[name]
+
     def container_for(self, user_id: str, agent: str | None = None) -> Container:
         """The container of that user's own agent, and of nobody else's."""
         name = self._still_theirs(user_id, agent)

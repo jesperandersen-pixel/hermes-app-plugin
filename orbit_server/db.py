@@ -174,6 +174,60 @@ CREATE TABLE IF NOT EXISTS vpn_peers (
     removed_at      TEXT
 );
 CREATE INDEX IF NOT EXISTS vpn_peers_live ON vpn_peers(removed_at, address);
+
+-- Rooms (off unless the agent has the "rooms" feature, see config.py).
+-- A staff is a group of people around one agent; a person can be in several
+-- staffs without their data mixing. A room belongs to one staff, and every
+-- member of the staff may read and write in it.
+CREATE TABLE IF NOT EXISTS staffs (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS staff_members (
+    staff_id   TEXT NOT NULL REFERENCES staffs(id),
+    user_id    TEXT NOT NULL REFERENCES users(id),
+    role       TEXT NOT NULL CHECK (role IN ('coach', 'staff')),
+    added_at   TEXT NOT NULL,
+    removed_at TEXT,
+    PRIMARY KEY (staff_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS rooms (
+    id         TEXT PRIMARY KEY,
+    staff_id   TEXT NOT NULL REFERENCES staffs(id),
+    title      TEXT NOT NULL,
+    match_id   TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS rooms_staff ON rooms(staff_id, updated_at);
+
+-- One message in a room. `rev` grows with every insert and change in the
+-- whole database, so a phone that asks for rev > N misses nothing.
+CREATE TABLE IF NOT EXISTS room_messages (
+    rev             INTEGER NOT NULL UNIQUE,
+    id              TEXT PRIMARY KEY,
+    room_id         TEXT NOT NULL REFERENCES rooms(id),
+    sender_id       TEXT REFERENCES users(id),
+    role            TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+    content         TEXT NOT NULL,
+    status          TEXT NOT NULL CHECK (status IN ('complete', 'streaming', 'failed', 'queued')),
+    to_agent        INTEGER NOT NULL DEFAULT 0,
+    reply_to        TEXT,
+    shared          TEXT,
+    decision_id     TEXT,
+    idempotency_key TEXT,
+    created_at      TEXT NOT NULL,
+    UNIQUE (room_id, sender_id, idempotency_key)
+);
+CREATE INDEX IF NOT EXISTS room_messages_room ON room_messages(room_id, rev);
+
+CREATE TABLE IF NOT EXISTS room_revs (
+    id  INTEGER PRIMARY KEY CHECK (id = 1),
+    rev INTEGER NOT NULL
+);
 """
 
 SCHEMA_VERSION = 1
@@ -213,6 +267,11 @@ class Database:
         # be found again (the app plugin's own entrance).
         if "pairing_code_id" not in {r["name"] for r in self._conn.execute("PRAGMA table_info(devices)")}:
             self._conn.execute("ALTER TABLE devices ADD COLUMN pairing_code_id TEXT")
+        # Who a person is to the agent: "own" (the person whose agent it is,
+        # as before) or "rooms" (a member of a staff, who reaches only the
+        # rooms, the staff's library and their own devices).
+        if "scope" not in {r["name"] for r in self._conn.execute("PRAGMA table_info(users)")}:
+            self._conn.execute("ALTER TABLE users ADD COLUMN scope TEXT NOT NULL DEFAULT 'own'")
         self._conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     def execute(self, sql: str, params: tuple | dict = ()) -> sqlite3.Cursor:

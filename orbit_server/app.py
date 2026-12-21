@@ -16,7 +16,8 @@ from .config import Settings
 from .db import Database
 from .errors import install_error_handlers
 from .push import ApnsProvider, LogPushProvider, PushProvider, PushQueue, RelayPushProvider
-from .routes import accounts, agent, approvals, chat
+from .routes import accounts, agent, approvals, chat, rooms as room_routes
+from .rooms import RoomService
 from .schemas import ErrorResponse
 from .security import RateLimiter
 from .inbox import ChannelInbox
@@ -59,6 +60,8 @@ def create_app(
     chat_service.recover()
     vpn = VpnManager(db, settings)
     vpn.sync()
+    rooms = RoomService(db, registry, settings)
+    inbox.rooms = rooms
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -86,6 +89,7 @@ def create_app(
         if hasattr(push_provider, "aclose"):
             await push_provider.aclose()
         await chat_service.shutdown()
+        await rooms.shutdown()
         await registry.aclose()
         db.close()
 
@@ -111,6 +115,7 @@ def create_app(
     app.state.vpn = vpn
     app.state.task_watcher = watcher
     app.state.inbox = inbox
+    app.state.rooms = rooms
     app.state.background = set()  # running task runs, so they are not collected early
     app.state.pairing_limiter = RateLimiter(settings.pairing_max_failures, settings.pairing_window_seconds)
     app.state.pairing_limiter_global = RateLimiter(
@@ -118,6 +123,6 @@ def create_app(
     )
 
     install_error_handlers(app)
-    for module in (accounts, chat, approvals, agent):
+    for module in (accounts, chat, approvals, agent, room_routes):
         app.include_router(module.router, prefix=f"/{API_VERSION}")
     return app

@@ -27,6 +27,7 @@ log = logging.getLogger("orbit.embedded")
 
 OWN = "own"
 OWNER_NAME = "Ejer"
+FEATURES = ("rooms", "library")
 
 
 def hermes_home() -> Path:
@@ -39,8 +40,36 @@ def hermes_home() -> Path:
     return Path(get_hermes_home())
 
 
+def own_env(home: Path) -> dict[str, str]:
+    """The APP_* settings in this agent's own .env. A gateway that serves
+    several profiles has one environment, so what is per agent is read from
+    the agent's own file."""
+    found: dict[str, str] = {}
+    try:
+        lines = (home / ".env").read_text().splitlines()
+    except OSError:
+        return found
+    for line in lines:
+        name, sep, value = line.strip().partition("=")
+        if sep and name.startswith("APP_"):
+            found[name] = value.strip().strip("'\"")
+    return found
+
+
+def _words(value: str) -> list[str]:
+    return [w.strip() for w in value.split(",") if w.strip()]
+
+
 def settings(home: Path, channel_url: str, key: str) -> Settings:
+    env = own_env(home)
+    # Additions for other apps (FIVE), off unless this agent's .env turns
+    # them on: APP_FEATURES=rooms,library.
+    features = frozenset(f for f in _words(env.get("APP_FEATURES", "")) if f in FEATURES)
     return Settings(
+        features=features,
+        mention_names=tuple(_words(env.get("APP_MENTION_NAMES", ""))),
+        require_mention=env.get("APP_REQUIRE_MENTION", "true").lower() not in ("false", "0", "no"),
+        library_dir=Path(env.get("APP_LIBRARY_DIR") or home / "app-library") if "library" in features else None,
         data_dir=home / "app",
         agents={
             OWN: AgentConfig(
@@ -72,18 +101,49 @@ def owner(db: Database) -> str:
     return person
 
 
-def pairing_code(home: Path | None = None) -> tuple[str, str]:
-    """A new pairing code for the owner: (code, valid until)."""
+def pairing_code(home: Path | None = None, member: dict | None = None) -> tuple[str, str]:
+    """A new pairing code for the owner, or with `member` ({name, staff,
+    role}) for a staff member who reaches only the staff's rooms and
+    library: (code, valid until)."""
     from .routes.accounts import issue_pairing_code
 
     s = settings(home or hermes_home(), "", "")
     s.data_dir.mkdir(parents=True, exist_ok=True)
     db = Database(s.db_path)
     try:
-        pairing = issue_pairing_code(db, owner(db), None, s.pairing_code_ttl_seconds)
+        person = owner(db)
+        if member is not None:
+            person = staff_member(db, s, member["name"], member["staff"], member.get("role") or "staff")
+        pairing = issue_pairing_code(db, person, None, s.pairing_code_ttl_seconds)
         return pairing.code, pairing.expires_at
     finally:
         db.close()
+
+
+def _rooms(db: Database, s: Settings):
+    from .agents import AgentRegistry
+    from .rooms import RoomService
+
+    if "rooms" not in s.features:
+        raise SystemExit("Rooms are off for this agent: add APP_FEATURES=rooms to its .env")
+    return RoomService(db, AgentRegistry(db, s), s)
+
+
+def staff_member(db: Database, s: Settings, name: str, staff: str, role: str) -> str:
+    """The person of that name in the staff, made the first time."""
+    from .routes.accounts import create_user
+
+    rooms = _rooms(db, s)
+    name = " ".join(name.split())
+    if not name:
+        raise SystemExit("A member needs a name")
+    rooms.add_staff(staff, staff)
+    person = db.scalar(
+        "SELECT u.id FROM users u JOIN staff_members m ON m.user_id = u.id"
+        " WHERE m.staff_id = ? AND fold(u.name) = fold(?) AND u.disabled_at IS NULL", (staff, name))
+    person = person or create_user(db, name, "adult", "member")
+    rooms.add_member(staff, person, role)
+    return person
 
 
 def _vpn():
@@ -133,7 +193,7 @@ def own_port(home: Path) -> int | None:
     return int(value) if value.isdigit() else None
 
 
-def pairing_link(home: Path | None = None, name: str = "", vpn=None) -> str:
+def pairing_link(home: Path | None = None, name: str = "", vpn=None, member: dict | None = None) -> str:
     """A new pairing link for the owner's phone, with its own tunnel to this
     Hermes: `orbit://pair?v=1&kind=hermes&...`. A secret until it is used."""
     from urllib.parse import urlencode
@@ -142,7 +202,7 @@ def pairing_link(home: Path | None = None, name: str = "", vpn=None) -> str:
     vpn = vpn or _vpn()
     if vpn is None:
         raise RuntimeError("no tunnel entrance next to the plugin (vpn.py)")
-    code, _ = pairing_code(home)
+    code, _ = pairing_code(home, member)
     port = own_port(home or hermes_home())
     _tidy(home or hermes_home(), vpn, port)  # the code before this one is replaced now
     profile = vpn.add_peer(peer_id(code), port)
@@ -292,10 +352,26 @@ def main(argv: list[str] | None = None) -> None:
     pair.add_argument("--link", action="store_true", help="a whole pairing link with a tunnel (a secret)")
     pair.add_argument("--name", default="", help="what the app calls this Hermes")
     pair.add_argument("--qr", action="store_true", help="show the pairing link as a QR code in the terminal")
+    pair.add_argument("--member", default="", help="pair a staff member (rooms feature) by name instead")
+    pair.add_argument("--staff", default="", help="the staff the member is in (lowercase, dashes)")
+    pair.add_argument("--role", default="staff", choices=("coach", "staff"))
     sub.add_parser("tidy", help="remove the tunnel access of phones that can no longer use it")
+    sub.add_parser("members", help="list the staffs, their members and rooms")
+    remove = sub.add_parser("member-remove", help="take a member out of a staff; their phones lose the rooms")
+    remove.add_argument("--staff", required=True)
+    remove.add_argument("--member", required=True)
+    room = sub.add_parser("room-add", help="a new room for a staff")
+    room.add_argument("--staff", required=True)
+    room.add_argument("--title", required=True)
+    room.add_argument("--match", default=None, help="the match the room is about")
+    lib = sub.add_parser("library-add", help="a new version of an item in a staff's library, from a JSON file")
+    lib.add_argument("--staff", required=True)
+    lib.add_argument("--item", required=True, help="lowercase, dashes")
+    lib.add_argument("--file", required=True, help='JSON: {"kind", "title", "body", "data", "source", "match_id"}')
+    lib.add_argument("--by", default="", help="who made it (default: the source)")
     args = parser.parse_args(argv)
+    home = hermes_home()
     if args.command == "tidy":
-        home = hermes_home()
         _load_app_settings(home)
         db = Database(settings(home, "", "").db_path)
         try:
@@ -303,13 +379,65 @@ def main(argv: list[str] | None = None) -> None:
         finally:
             db.close()
         return
-    if args.command == "pair" and args.qr:
-        show_qr(pairing_link(name=args.name))
-    elif args.command == "pair" and args.link:
-        print(pairing_link(name=args.name))
-    elif args.command == "pair":
-        code, until = pairing_code()
-        print(f"{code}\t{until}")
+    if args.command == "pair":
+        member = None
+        if args.member:
+            if not args.staff:
+                raise SystemExit("--member needs --staff")
+            member = {"name": args.member, "staff": args.staff, "role": args.role}
+        if args.qr:
+            show_qr(pairing_link(name=args.name, member=member))
+        elif args.link:
+            print(pairing_link(name=args.name, member=member))
+        else:
+            code, until = pairing_code(member=member)
+            print(f"{code}\t{until}")
+        return
+    if args.command == "library-add":
+        import json
+
+        from .library import Library, LibraryError
+
+        s = settings(home, "", "")
+        if s.library_dir is None:
+            raise SystemExit("The library is off for this agent: add library to APP_FEATURES in its .env")
+        spec = json.loads(Path(args.file).read_text())
+        try:
+            v = Library(s.library_dir).put(
+                args.staff, args.item, kind=spec.get("kind", "report"), title=spec.get("title", ""),
+                body=spec.get("body", ""), data=spec.get("data"), source=spec.get("source", "Agent"),
+                created_by=args.by or spec.get("source", "Agent"), match_id=spec.get("match_id"),
+                based_on=spec.get("based_on"))
+        except LibraryError as err:
+            raise SystemExit(f"Not added: {err.message}")
+        print(f"{v['id']} version {v['version']} sha256 {v['sha256']}")
+        return
+    s = settings(home, "", "")
+    s.data_dir.mkdir(parents=True, exist_ok=True)
+    db = Database(s.db_path)
+    try:
+        rooms = _rooms(db, s)
+        if args.command == "members":
+            for staff in db.all("SELECT id, name FROM staffs ORDER BY id"):
+                print(f"{staff['id']}")
+                for m in rooms.members(staff["id"]):
+                    print(f"  {m['role']:6} {m['name']}")
+                for r in db.all("SELECT id, title FROM rooms WHERE staff_id = ? ORDER BY created_at", (staff["id"],)):
+                    print(f"  room   {r['title']} ({r['id']})")
+        elif args.command == "member-remove":
+            person = db.scalar(
+                "SELECT u.id FROM users u JOIN staff_members m ON m.user_id = u.id"
+                " WHERE m.staff_id = ? AND fold(u.name) = fold(?) AND m.removed_at IS NULL",
+                (args.staff, args.member))
+            if person is None:
+                raise SystemExit("No such member in that staff")
+            rooms.remove_member(args.staff, person)
+            print("removed")
+        elif args.command == "room-add":
+            rooms.add_staff(args.staff, args.staff)
+            print(rooms.add_room(args.staff, args.title, args.match))
+    finally:
+        db.close()
 
 
 if __name__ == "__main__":

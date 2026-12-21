@@ -40,6 +40,7 @@ TOPIC_ID = re.compile(r"[0-9a-f]{32}")
 class ChannelInbox:
     def __init__(self, db: Database, agents: AgentRegistry, push: PushQueue, settings: Settings):
         self._db, self._agents, self._push, self._settings = db, agents, push, settings
+        self.rooms = None  # the RoomService, when the app has one
 
     async def run(self) -> None:
         channels = self._agents.channels()
@@ -108,6 +109,12 @@ class ChannelInbox:
             text, filename = str(event.get("caption") or "").strip(), str(event.get("name") or "fil")
         else:
             return 0
+        chat_id = str(event.get("chat_id") or "")
+        if chat_id.startswith("room-"):
+            # The agent writes to a room on its own (a cron job, send_message).
+            if self.rooms is None or not text:
+                return 0
+            return 1 if self.rooms.from_agent(chat_id.removeprefix("room-"), text) else 0
         saved = 0
         for user_id, conversation_id in self._targets(name, str(event.get("chat_id") or "")):
             message_id = new_id()

@@ -65,12 +65,15 @@ class HermesChannel:
     def client(self) -> httpx.AsyncClient:
         return self._client
 
-    async def _post(self, chat_id: str, text: str, files: list[dict] | None = None, voice: bool = False) -> int:
-        r = await self._client.post(
-            self.base_url + "/v1/messages",
-            json={"chat_id": chat_id, "text": text, "files": files or [], "voice": voice},
-            headers=self._headers,
-        )
+    async def _post(self, chat_id: str, text: str, files: list[dict] | None = None, voice: bool = False,
+                    group: AgentRequest | None = None) -> int:
+        body = {"chat_id": chat_id, "text": text, "files": files or [], "voice": voice}
+        if group is not None and group.chat_type == "group":
+            # Only for a room: an older plugin ignores these fields.
+            body |= {"chat_type": "group", "user_id": group.sender_id, "user_name": group.sender_name}
+            if group.channel_context:
+                body["channel_context"] = group.channel_context
+        r = await self._client.post(self.base_url + "/v1/messages", json=body, headers=self._headers)
         if r.status_code in (401, 403):
             raise AgentError("agent_unavailable", "The app channel refused the key")
         if r.status_code != 202:
@@ -99,7 +102,7 @@ class HermesChannel:
         ]
         done = False
         try:
-            seq = await self._post(chat_id, request.text, files, request.voice)
+            seq = await self._post(chat_id, request.text, files, request.voice, request)
             url = f"{self.base_url}/v1/events"
             params = {"after": str(seq), "chat_id": chat_id}
             async with self._client.stream("GET", url, params=params, headers=self._headers) as resp:
@@ -144,12 +147,12 @@ class HermesChannel:
             if not done:
                 # The person pressed stop: ask Hermes to stop as well, the way
                 # a person on Telegram would.
-                asyncio.create_task(self._stop(chat_id))
+                asyncio.create_task(self._stop(chat_id, request))
             raise
 
-    async def _stop(self, chat_id: str) -> None:
+    async def _stop(self, chat_id: str, request: AgentRequest | None = None) -> None:
         try:
-            await self._post(chat_id, "/stop")
+            await self._post(chat_id, "/stop", group=request)
         except (AgentError, httpx.HTTPError) as exc:
             log.warning("stop not delivered: %s", type(exc).__name__)
 

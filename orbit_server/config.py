@@ -88,6 +88,20 @@ class Settings:
     vpn_peers_file: Path | None = None  # default: <data_dir>/vpn-peers.json
     sse_keepalive_seconds: float = 15.0
 
+    # Additions for other apps on the plugin (FIVE). All off by default, so
+    # an agent behaves exactly as before until its owner turns them on.
+    features: frozenset[str] = frozenset()
+    # The agent rooms talk to; default: default_agent.
+    rooms_agent: str | None = None
+    # In rooms the agent answers only when it is addressed, the way Hermes'
+    # own adapters do with require_mention. The patterns are names, matched
+    # case-blind as whole words, with or without "@".
+    require_mention: bool = True
+    mention_names: tuple[str, ...] = ()
+    # The staff library: one folder per staff, readable by other profiles
+    # as a Hermes skills folder (skills.external_dirs).
+    library_dir: Path | None = None
+
     @property
     def db_path(self) -> Path:
         return self.data_dir / "orbit.sqlite3"

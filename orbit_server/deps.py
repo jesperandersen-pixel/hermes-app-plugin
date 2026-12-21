@@ -14,6 +14,10 @@ from .db import now_iso
 from .errors import ApiError
 from .security import hash_secret
 
+ROOMS_SCOPE = tuple(
+    f"/v1/{p}" for p in ("rooms", "library", "staffs", "capabilities", "me", "devices", "health")
+)
+
 _bearer = HTTPBearer(auto_error=False, description="Device token from POST /v1/pairing/claim")
 
 
@@ -50,6 +54,10 @@ async def current_principal(
     user = db.one("SELECT * FROM users WHERE id = ? AND disabled_at IS NULL", (device["user_id"],))
     if user is None:
         raise unauthorized
+    if user["scope"] == "rooms" and not request.url.path.startswith(ROOMS_SCOPE):
+        # A staff member reaches the rooms, the staff library and their own
+        # devices; nothing of the agent's owner.
+        raise ApiError(403, "forbidden", "This device reaches only the staff's rooms")
     db.execute("UPDATE devices SET last_seen_at = ? WHERE id = ?", (now_iso(), device["id"]))
     return Principal(user=user, device=device)
 

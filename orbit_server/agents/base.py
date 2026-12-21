@@ -28,6 +28,14 @@ class AgentRequest:
     chat_id: str | None = None
     # The one attachment is a voice message for the agent to hear.
     voice: bool = False
+    # A room: several people in one Hermes session ("group"). Hermes puts the
+    # sender's name in front of the message itself. `channel_context` is what
+    # was said in the room since the agent last spoke, not addressed to it
+    # (Hermes' own MessageEvent.channel_context, as Discord's backfill).
+    chat_type: str = "dm"
+    sender_id: str | None = None
+    sender_name: str | None = None
+    channel_context: str | None = None
 
 
 @dataclass(frozen=True)
