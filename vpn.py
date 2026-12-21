@@ -149,8 +149,12 @@ def listen_port() -> Optional[int]:
     return int(value) if value else None
 
 
-def api_port() -> int:
-    return int(_env("APP_API_PORT") or _env("APP_PORT") or DEFAULT_API_PORT)
+def api_port(port: Optional[int] = None) -> int:
+    """This agent's app API port. A gateway that serves several profiles in
+    one process passes it: the process's environment is then another
+    agent's, and a wrong port here would make that agent's phones look like
+    this one's."""
+    return int(port or _env("APP_API_PORT") or _env("APP_PORT") or DEFAULT_API_PORT)
 
 
 def _network() -> ipaddress.IPv4Network:
@@ -204,12 +208,12 @@ def write_entrance(port: int, endpoint: str) -> None:
         _write_private(entrance_path(), json.dumps({"port": int(port), "endpoint": endpoint}) + "\n")
 
 
-def _mine(peer: dict) -> bool:
+def _mine(peer: dict, port: Optional[int] = None) -> bool:
     """Whether a peer is one of this agent's phones. One without a port is
     from before entrances were shared and belongs to the agent whose own
     folder this is."""
     if "port" in peer:
-        return int(peer["port"]) == api_port()
+        return int(peer["port"]) == api_port(port)
     return home() == own_home() or bool(_env("APP_VPN_HOME"))
 
 
@@ -300,14 +304,14 @@ def _write_peers(peers: list[dict]) -> None:
     _write_private(_peers_path(), json.dumps({"peers": peers}, indent=1) + "\n")
 
 
-def peers() -> list[dict]:
+def peers(port: Optional[int] = None) -> list[dict]:
     """This agent's phones: id, public_key, address, port, created_at. Other
     agents' phones on a shared entrance are not listed."""
     with _locked():
-        return [p for p in _read_peers() if _mine(p)]
+        return [p for p in _read_peers() if _mine(p, port)]
 
 
-def add_peer(peer_id: str) -> VpnProfile:
+def add_peer(peer_id: str, port: Optional[int] = None) -> VpnProfile:
     """Lets one phone in and returns its tunnel profile. A peer that already
     has this id gets a new key and keeps its address; the old key stops
     working. Raises VpnUnavailable or VpnFull."""
@@ -320,7 +324,7 @@ def add_peer(peer_id: str) -> VpnProfile:
     with _locked():
         server_key = _ensure_server_key()
         current = _read_peers()
-        old = next((p for p in current if p.get("id") == peer_id and _mine(p)), None)
+        old = next((p for p in current if p.get("id") == peer_id and _mine(p, port)), None)
         others = [p for p in current if p is not old]
         if old is not None:
             address = old["address"]
@@ -334,7 +338,7 @@ def add_peer(peer_id: str) -> VpnProfile:
             "id": peer_id,
             "public_key": public,
             "address": address,
-            "port": api_port(),
+            "port": api_port(port),
             "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         })
         _write_peers(others)
@@ -344,15 +348,15 @@ def add_peer(peer_id: str) -> VpnProfile:
         server_key=server_key,
         key=private,
         address=address,
-        target=f"{server_address()}:{api_port()}",
+        target=f"{server_address()}:{api_port(port)}",
     )
 
 
-def remove_peer(peer_id: str) -> bool:
+def remove_peer(peer_id: str, port: Optional[int] = None) -> bool:
     """Shuts one of this agent's phones out. Returns whether it was there."""
     with _locked():
         current = _read_peers()
-        kept = [p for p in current if not (p.get("id") == str(peer_id) and _mine(p))]
+        kept = [p for p in current if not (p.get("id") == str(peer_id) and _mine(p, port))]
         if len(kept) == len(current):
             return False
         _write_peers(kept)
@@ -363,10 +367,12 @@ def remove_peer(peer_id: str) -> bool:
 # ---- the entrance itself
 
 
-def start_endpoint() -> Optional[subprocess.Popen]:
+def start_endpoint(listen: Optional[int] = None, api: Optional[int] = None) -> Optional[subprocess.Popen]:
     """Starts orbit-vpn if the entrance is set up, else returns None. The
-    program stops by itself if this process goes away."""
-    port = listen_port()
+    program stops by itself if this process goes away. `listen` and `api`
+    are this agent's APP_VPN_PORT and app API port, when the caller knows
+    them better than the process's environment does."""
+    port = listen or listen_port()
     if port is None:
         return None
     program = binary()
@@ -377,7 +383,7 @@ def start_endpoint() -> Optional[subprocess.Popen]:
         _ensure_server_key()
         if not _peers_path().exists():
             _write_peers([])
-    api = api_port()
+    api = api_port(api)
     if home() == own_home():
         stamp_unowned(api)  # this agent's phones from before entrances were shared
     known = entrance().get("port")

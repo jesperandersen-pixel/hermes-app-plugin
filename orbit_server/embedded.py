@@ -117,6 +117,22 @@ def _load_app_settings(home: Path) -> None:
             os.environ[name] = value.strip().strip("'\"")
 
 
+def own_port(home: Path) -> int | None:
+    """This agent's app API port as its own .env has it, whatever the
+    process's environment says: it decides which phones are this agent's."""
+    found: dict[str, str] = {}
+    try:
+        lines = (home / ".env").read_text().splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        name, sep, value = line.strip().partition("=")
+        if sep and name in ("APP_API_PORT", "APP_PORT"):
+            found[name] = value.strip().strip("'\"")
+    value = found.get("APP_API_PORT") or found.get("APP_PORT") or ""
+    return int(value) if value.isdigit() else None
+
+
 def pairing_link(home: Path | None = None, name: str = "", vpn=None) -> str:
     """A new pairing link for the owner's phone, with its own tunnel to this
     Hermes: `orbit://pair?v=1&kind=hermes&...`. A secret until it is used."""
@@ -127,8 +143,9 @@ def pairing_link(home: Path | None = None, name: str = "", vpn=None) -> str:
     if vpn is None:
         raise RuntimeError("no tunnel entrance next to the plugin (vpn.py)")
     code, _ = pairing_code(home)
-    _tidy(home or hermes_home(), vpn)  # the code before this one is replaced now
-    profile = vpn.add_peer(peer_id(code))
+    port = own_port(home or hermes_home())
+    _tidy(home or hermes_home(), vpn, port)  # the code before this one is replaced now
+    profile = vpn.add_peer(peer_id(code), port)
     query = {
         "v": "1",
         "kind": "hermes",
@@ -155,7 +172,7 @@ def peer_id(code: str) -> str:
     return PEER_PREFIX + hash_secret(normalize_pairing_code(code))[:24]
 
 
-def tidy_peers(db: Database, vpn) -> list[str]:
+def tidy_peers(db: Database, vpn, port: int | None = None) -> list[str]:
     """Removes the tunnel access of phones that can no longer use it: a code
     that ran out or was replaced before anyone used it, a phone that was
     removed, and accesses from before they were tied to their code. Returns
@@ -165,7 +182,7 @@ def tidy_peers(db: Database, vpn) -> list[str]:
 
     now = now_iso()
     removed = []
-    for peer in vpn.peers():
+    for peer in vpn.peers(port):
         pid = str(peer.get("id") or "")
         if not pid.startswith(PEER_PREFIX):
             continue
@@ -175,15 +192,15 @@ def tidy_peers(db: Database, vpn) -> list[str]:
             (code["used_at"] is None and code["expires_at"] > now)
             or db.scalar("SELECT 1 FROM devices WHERE pairing_code_id = ? AND revoked_at IS NULL", (code["id"],))
         )
-        if not live and vpn.remove_peer(pid):
+        if not live and vpn.remove_peer(pid, port):
             removed.append(pid)
     return removed
 
 
-def _tidy(home: Path, vpn) -> None:
+def _tidy(home: Path, vpn, port: int | None = None) -> None:
     db = Database(settings(home, "", "").db_path)
     try:
-        tidy_peers(db, vpn)
+        tidy_peers(db, vpn, port)
     finally:
         db.close()
 
@@ -194,15 +211,19 @@ class PluginVpn:
 
     enabled = False
 
-    def __init__(self, db: Database, vpn):
-        self._db, self._vpn = db, vpn
+    def __init__(self, db: Database, vpn, port: int | None = None):
+        # The port is this agent's app API port. It is given, not read from
+        # the environment: a gateway that serves several profiles has one
+        # environment, and tidying with another agent's port would remove
+        # that agent's phones.
+        self._db, self._vpn, self._port = db, vpn, port
 
     def bind(self, code_id: str, device_id: str) -> None:
         pass
 
     def sync(self) -> None:
         try:
-            gone = tidy_peers(self._db, self._vpn)
+            gone = tidy_peers(self._db, self._vpn, self._port)
             if gone:
                 log.info("tunnel access removed for %d phone(s)", len(gone))
         except Exception:
@@ -224,7 +245,7 @@ async def serve(host: str, port: int, channel_url: str, key: str, home: Path | N
     if vpn is not None:
         # No timer: what ran out is tidied at start, at the next pairing code
         # and when a phone is removed.
-        app.state.vpn = PluginVpn(app.state.db, vpn)
+        app.state.vpn = PluginVpn(app.state.db, vpn, port)
         app.state.vpn.sync()
 
     class Quiet(uvicorn.Server):
@@ -278,7 +299,7 @@ def main(argv: list[str] | None = None) -> None:
         _load_app_settings(home)
         db = Database(settings(home, "", "").db_path)
         try:
-            print(f"removed {len(tidy_peers(db, _vpn()))}")
+            print(f"removed {len(tidy_peers(db, _vpn(), own_port(home)))}")
         finally:
             db.close()
         return

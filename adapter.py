@@ -133,7 +133,9 @@ class AppAdapter(BasePlatformAdapter):
         # ---- Orbit VPN hook (vpn.py): start this Hermes' WireGuard entrance.
         self._vpn_proc = None
         try:
-            self._vpn_proc = _vpn.start_endpoint()
+            # This profile's own settings: one gateway can serve several.
+            listen, api = _secret("APP_VPN_PORT"), _secret("APP_API_PORT") or str(self.port)
+            self._vpn_proc = _vpn.start_endpoint(int(listen) if listen else None, int(api))
         except Exception:  # the chat must work even if the entrance does not
             logger.exception("app: WireGuard entrance not started")
         # ---- end Orbit VPN hook
