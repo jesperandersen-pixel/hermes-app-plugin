@@ -214,6 +214,8 @@ class RoomService:
         key = (idempotency_key or "").strip()
         if not key or len(key) > 100:
             raise ApiError(422, "validation_error", "Give an idempotency_key of at most 100 characters")
+        if shared and shared.get("kind") == "context":
+            shared = self._context(room["staff_id"], shared)
         # `plain`: a line the app writes itself, never a turn for the agent.
         # In a direct room every message is to the agent.
         to_agent = False if plain else (to_agent or room["member_id"] is not None or self.addressed(text))
@@ -236,6 +238,30 @@ class RoomService:
         if to_agent:
             self._enqueue(room["id"], message_id)
         return self.message(message_id), True
+
+    def _context(self, staff_id: str, shared: dict) -> dict:
+        """What a question is about, as the app sends it: exact versions in
+        the staff's own library (a report, a player, stats) and the match.
+        Each must exist, so the agent looks up what the coach saw."""
+        from .library import Library, LibraryError
+
+        refs = shared.get("refs")
+        if not isinstance(refs, list) or not 1 <= len(refs) <= 6:
+            raise ApiError(422, "validation_error", "A context names 1 to 6 library versions")
+        if "library" not in self._settings.features or self._settings.library_dir is None:
+            raise ApiError(422, "unknown_reference", "The staff has no library")
+        library, found = Library(self._settings.library_dir), []
+        for ref in refs:
+            item, version = (ref or {}).get("item"), (ref or {}).get("version")
+            try:
+                v = library.get(staff_id, str(item), int(version)) if item and version else None
+            except (LibraryError, ValueError, TypeError):
+                v = None
+            if v is None:
+                raise ApiError(422, "unknown_reference", "A referenced version is not in the staff's library")
+            found.append({"item": v["id"], "version": v["version"], "kind": v["kind"], "title": v["title"]})
+        match = shared.get("match_id")
+        return {"kind": "context", "refs": found, "match_id": str(match)[:100] if match else None}
 
     def from_agent(self, room_id: str, text: str) -> dict | None:
         """A message the agent sent to the room on its own (send_message)."""
@@ -318,8 +344,11 @@ class RoomService:
                 (self._next_rev(), reply_id, room_id, trigger_id, now),
             )
         self._changed(room_id)
+        text = trigger["content"]
+        if (trigger.get("shared") or {}).get("kind") == "context":
+            text = context_line(trigger["shared"]) + "\n\n" + text
         request = AgentRequest(
-            user_id=sender["id"], conversation_id=room_id, chat_id=chat_id(room_id), text=trigger["content"],
+            user_id=sender["id"], conversation_id=room_id, chat_id=chat_id(room_id), text=text,
             chat_type="dm" if direct else "group", sender_id=sender["id"], sender_name=sender["name"],
             channel_context=None if direct else self.context_for(room_id, trigger),
         )
@@ -425,3 +454,13 @@ def as_dict(row) -> dict:
         "decision_id": row["decision_id"],
         "created_at": row["created_at"],
     }
+
+
+def context_line(shared: dict) -> str:
+    """The context the coach asked from, for the agent: exact versions to
+    read with staff_library_read (item and version), not the newest."""
+    refs = "; ".join(f"{r['kind']} \"{r['title']}\" = {r['item']} v{r['version']}" for r in shared.get("refs") or [])
+    match = f"; match {shared['match_id']}" if shared.get("match_id") else ""
+    return (f"[Asked from the app about: {refs}{match}. Read exactly these versions with staff_library_read "
+            "(item and version) and say which version you answer about.]")
+

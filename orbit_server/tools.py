@@ -116,7 +116,11 @@ SAVE_NOTE = {
         "Save a concrete basketball observation a coach just gave you as a note for the whole staff, "
         "so you can use it with the other coaches. Use it on your own, without asking, whenever a coach "
         "tells you something specific about a player, a team or a match (what they saw, a film clip, a "
-        "hunch). Write the observation in your own short words; never copy the coach's whole message, "
+        "hunch). First find the stable id: look the player up in the staff's current report or player "
+        "items (staff_library_read) or in the KBL data, matching name, team and season, and pass it as "
+        "subject_id (and match_id when you know the match). A shirt number is never the key: two teams "
+        "can both have a #9. If more than one player could be meant, ask the coach which one before "
+        "saving. If you cannot find an id, save without subject_id; never guess one. Write the observation in your own short words; never copy the coach's whole message, "
         "and leave out private or sensitive personal details. If it is unclear which player is meant "
         "(no number and team, or two possible players), ask the coach first and save afterwards. A "
         "suggestion, a question or a disagreement is not a decision: save it with that kind. Never "
@@ -127,7 +131,8 @@ SAVE_NOTE = {
         "type": "object",
         "properties": {
             "subject_type": {"type": "string", "enum": list(SUBJECTS)},
-            "subject_label": {"type": "string", "description": "How the staff says it, e.g. '#9 Havneby BK'."},
+            "subject_label": {"type": "string",
+                              "description": "Name, number and team, e.g. '#9 Lou Eksempel, Havneby BK'."},
             "subject_id": {"type": "string",
                            "description": "The stable id from the library or KBL data (player_id, team_id, "
                                           "match_id), when known. Never a name or a shirt number."},
@@ -149,7 +154,9 @@ FIND_NOTES = {
         "the saved notes, with who said it, when and of which kind. Always use it before you answer about "
         "a player, a team or a match, and bring the coaches' notes together with the library: say who "
         "noticed what, and keep film apart from hypothesis. Quote a note with its author, never as a "
-        "whole message from another coach's conversation."),
+        "whole message from another coach's conversation. Look a player up by subject_id: that gives "
+        "the notes bound to exactly that player. Notes found only by words have no id or another one; "
+        "never treat them as about the player unless name and team clearly match, and say so."),
     "parameters": {
         "type": "object",
         "properties": {
