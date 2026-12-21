@@ -41,6 +41,8 @@ log = logging.getLogger("orbit.rooms")
 CHAT_PREFIX = "room-"
 CONTEXT_LIMIT = 40  # messages given as context at most
 MAX_TEXT = 20_000
+VIEW_KEYS = ("section", "period", "game")
+VIEW_VALUE = re.compile(r"[A-Za-z0-9_-]{1,60}")
 
 
 def chat_id(room_id: str) -> str:
@@ -261,7 +263,16 @@ class RoomService:
                 raise ApiError(422, "unknown_reference", "A referenced version is not in the staff's library")
             found.append({"item": v["id"], "version": v["version"], "kind": v["kind"], "title": v["title"]})
         match = shared.get("match_id")
-        return {"kind": "context", "refs": found, "match_id": str(match)[:100] if match else None}
+        context = {"kind": "context", "refs": found, "match_id": str(match)[:100] if match else None}
+        # Optional: what part of it was on the screen (section, period, game).
+        view = shared.get("view")
+        if view is not None:
+            if not isinstance(view, dict) or not all(
+                    k in VIEW_KEYS and isinstance(v, str) and VIEW_VALUE.fullmatch(v) for k, v in view.items()):
+                raise ApiError(422, "validation_error", "A view names a section, a period or a game")
+            if view:
+                context["view"] = view
+        return context
 
     def from_agent(self, room_id: str, text: str) -> dict | None:
         """A message the agent sent to the room on its own (send_message)."""
@@ -461,6 +472,9 @@ def context_line(shared: dict) -> str:
     read with staff_library_read (item and version), not the newest."""
     refs = "; ".join(f"{r['kind']} \"{r['title']}\" = {r['item']} v{r['version']}" for r in shared.get("refs") or [])
     match = f"; match {shared['match_id']}" if shared.get("match_id") else ""
+    view = ", ".join(f"{k} {v}" for k, v in (shared.get("view") or {}).items())
+    if view:
+        match += f"; the coach is looking at {view}, so answer for that and name the period"
     return (f"[Asked from the app about: {refs}{match}. Read exactly these versions with staff_library_read "
             "(item and version) and say which version you answer about.]")
 
