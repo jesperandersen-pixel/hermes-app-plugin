@@ -438,7 +438,7 @@ CREATE TABLE IF NOT EXISTS staff_plan_editions (
     created_by      TEXT NOT NULL REFERENCES users(id),
     idempotency_key TEXT NOT NULL,
     created_at      TEXT NOT NULL,
-    UNIQUE (staff_id, game_id, number),
+    UNIQUE (staff_id, game_id, audience, number),
     UNIQUE (staff_id, created_by, idempotency_key)
 );
 -- A coach asked the agent to look at the plan.
@@ -528,6 +528,21 @@ class Database:
             for column in columns:
                 if column.split()[0] not in have:
                     self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
+        # PDF editions are numbered per audience since 0.12.0. The saved ones
+        # keep the number that is printed in them.
+        made = self._conn.execute("SELECT sql FROM sqlite_master WHERE name = 'staff_plan_editions'").fetchone()["sql"]
+        if "UNIQUE (staff_id, game_id, number)" in made:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(made.replace("staff_plan_editions", "staff_plan_editions_new", 1).replace(
+                    "UNIQUE (staff_id, game_id, number)", "UNIQUE (staff_id, game_id, audience, number)"))
+                self._conn.execute("INSERT INTO staff_plan_editions_new SELECT * FROM staff_plan_editions")
+                self._conn.execute("DROP TABLE staff_plan_editions")
+                self._conn.execute("ALTER TABLE staff_plan_editions_new RENAME TO staff_plan_editions")
+                self._conn.execute("COMMIT")
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
         self._conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS rooms_direct ON rooms(staff_id, member_id)"
                            " WHERE member_id IS NOT NULL")
         self._conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")

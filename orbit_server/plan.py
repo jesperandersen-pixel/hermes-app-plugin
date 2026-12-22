@@ -391,7 +391,7 @@ class Plans:
     def editions(self, staff_id: str, game: dict) -> list[dict]:
         marks = ",".join("?" * len(game["ids"]))
         return [self._edition(r) for r in self._db.all(
-            f"SELECT * FROM staff_plan_editions WHERE staff_id = ? AND game_id IN ({marks}) ORDER BY number DESC",
+            f"SELECT * FROM staff_plan_editions WHERE staff_id = ? AND game_id IN ({marks}) ORDER BY created_at DESC, number DESC",
             (staff_id, *game["ids"]))]
 
     def _edition(self, r) -> dict:
@@ -404,9 +404,11 @@ class Plans:
         return self._dir / "editions" / f"{edition_id}.pdf"
 
     def publish(self, staff_id: str, user_id: str, game_id: str, *, number: int, revision: int, audience: str,
-                points: list[str], pages: int, pdf: bytes, key: str) -> dict:
+                points: list[str], pages: int, pdf: bytes, key: str, own_series: bool = False) -> dict:
         """Keeps the finished file, once and for good. What it holds must be
-        the plan as it is now, and only what the audience may have."""
+        the plan as it is now, and only what the audience may have.
+        `own_series`: numbered among those for the same audience; an older app
+        counts all of the game's, which leaves the audience's own free too."""
         game = self._game(staff_id, game_id)
         earlier = self._db.one("SELECT * FROM staff_plan_editions WHERE staff_id = ? AND created_by = ? AND"
                                " idempotency_key = ?", (staff_id, user_id, key))
@@ -419,7 +421,8 @@ class Plans:
             now, plan, _ = self._now(staff_id, game)
             if now != revision:
                 raise plan_changed()
-            if number != 1 + max((e["number"] for e in self.editions(staff_id, game)), default=0):
+            if number != 1 + max((e["number"] for e in self.editions(staff_id, game)
+                                  if not own_series or e["audience"] == audience), default=0):
                 raise ApiError(409, "edition_taken", "Another edition was saved first")
             stand, mine = [r["id"] for r in plan], self._points([r["id"] for r in plan])
             if not points or points != [i for i in stand if i in points]:
@@ -516,8 +519,8 @@ class Plans:
         row = self._db.one("SELECT * FROM staff_plan_checks WHERE id = ?", (check_id,))
         if row is None or row["status"] != "running":
             return
-        answer = row["answer"] or (json.dumps({"headline": None, "text": said[:4000], "evidence": [], "suggestion": None,
-                                               "ask_next": None}, ensure_ascii=False) if said else None)
+        answer = row["answer"] or (json.dumps({"headline": None, "text": said[:4000], "evidence": [], "based_on": [],
+                                               "suggestion": None, "ask_next": None}, ensure_ascii=False) if said else None)
         self._db.execute("UPDATE staff_plan_checks SET status = ?, answer = ?, done_at = ? WHERE id = ?",
                          ("done" if answer else "failed", answer, now_iso(), check_id))
 
@@ -549,12 +552,29 @@ class Plans:
                                "instruction you mean to change, or nothing, and do not tell the coach about this")
             suggestion = {"text": text, "section": section, "player_ids": ([first] if first else []) + more,
                           "replaces": replaces}
+        based_on = self._based_on(staff_id, game, row["revision"], args.get("based_on") or [])
         found = {"headline": _clean(args.get("headline"), 160, "The headline", required=True),
                  "text": _clean(args.get("text"), 700, "The reason", required=True), "evidence": evidence,
-                 "suggestion": suggestion, "ask_next": _clean(args.get("ask_next"), 120, "The follow-up")}
+                 "based_on": based_on, "suggestion": suggestion, "ask_next": _clean(args.get("ask_next"), 120, "The follow-up")}
         self._db.execute("UPDATE staff_plan_checks SET answer = ? WHERE id = ?",
                          (json.dumps(found, ensure_ascii=False), row["id"]))
         return found
+
+    def _based_on(self, staff_id: str, game: dict, revision: int, ids: list[str]) -> list[dict]:
+        """The plan's own instructions an answer rests on: which one, in which
+        version, and its words then. They stay in the answer when the plan
+        changes; the place is only said while the plan is the one looked at."""
+        now, out = self.read(staff_id, game["id"]), []
+        here = {i["decision"]["id"]: (n, i) for part in ("items", "follow_up") for n, i in enumerate(now[part], 1)}
+        for decision_id in dict.fromkeys(ids[:6]):
+            row = self._db.one("SELECT * FROM staff_decisions WHERE id = ? AND staff_id = ?", (decision_id, staff_id))
+            if row is None or row["game_id"] not in game["ids"]:
+                raise ApiError(422, "unknown_decision", "based_on holds the ids of instructions in this plan")
+            n, i = here.get(decision_id, (None, None))
+            out.append({"id": decision_id, "version": row["version"], "text": row["text"],
+                        "number": n if now["revision"] == revision else None,
+                        "section": i["section"] if i else None, "players": i["players"] if i else []})
+        return out
 
     def brief(self, row) -> str:
         """The whole turn for the agent: the plan as it is, and what the
@@ -620,6 +640,8 @@ Find the ONE thing that matters most: a concrete gap, two instructions that cann
 been given. Think as an assistant coach who has to make this plan work on the floor. Rules:
 - If nothing material is missing, say that plainly and suggest nothing. No checklist, no praise, no list of extras.
 - A missing assignment is a question about the plan, not something a statistic proves. Say which it is.
+- When the point is a gap, a clash or an unclear job in the plan, put the ids of the instructions it comes from in \
+based_on, so the coach sees them. Facts from the scout go in evidence. A point can have both.
 - Use only the scout below (or staff_library_read for its exact versions). Never invent film, a hand, an injury, a \
 coverage or an agreement. If no film was reviewed, box scores say nothing about where or how. If the scout is null, \
 check only that the plan holds together.

@@ -460,6 +460,8 @@ class NewEdition(BaseModel):
     audience: str = Field(max_length=20)
     points: list[str] = Field(min_length=1, max_length=200)
     pages: int = Field(ge=1, le=100)
+    # The number counts only this audience's editions (0.12.0); left out by an app that counts them all.
+    own_series: bool = False
     pdf: str = Field(max_length=14_000_000)  # base64
     idempotency_key: str = Field(min_length=1, max_length=100)
 

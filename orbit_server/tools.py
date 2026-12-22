@@ -388,6 +388,10 @@ ANSWER_PLAN = {
                     "source": {"type": "string", "description": "Where it is from and which games or dates, e.g. 'KBL box "
                                                                 "scores · 25 Nov, 3 Dec and 19 Dec 2026'."}},
                     "required": ["text", "source"]}},
+            "based_on": {
+                "type": "array", "maxItems": 6, "items": {"type": "string"},
+                "description": "The ids of the plan's own instructions this point comes from: the two that clash, or the "
+                               "one that leaves a job open. Always when the point is about the plan itself."},
             "suggestion": {
                 "type": "object", "description": "At most one change. Leave out when nothing needs changing.",
                 "properties": {
