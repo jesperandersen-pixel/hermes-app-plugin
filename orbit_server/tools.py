@@ -16,7 +16,7 @@ import json
 from pathlib import Path
 
 from .db import Database
-from .decisions import SIDES, Decisions
+from .decisions import CARD_ONLY, SIDES, Decisions
 from .errors import ApiError
 from .notes import KINDS, SUBJECTS, Notes
 from .rooms import CHAT_PREFIX, QUIET_ID
@@ -185,7 +185,8 @@ def propose_decision(args: dict, **_) -> str:
                         "next": "Nothing was added. Do not propose it again."})
     return _result({"proposal": _for_agent(proposal), "status": "waiting for a coach to confirm; not decided",
                     "next": "The card with Confirm, Edit and Dismiss now stands in Staff. It says it all: unless the "
-                            "coach also asked you something else, end with exactly NO_REPLY."})
+                            "coach also asked you something else, your whole answer is the marker "
+                            + (CARD_ONLY if member else "NO_REPLY") + " and nothing else"})
 
 
 def add_game(args: dict, **_) -> str:

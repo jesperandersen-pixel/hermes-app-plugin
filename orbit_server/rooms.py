@@ -44,7 +44,7 @@ from typing import AsyncIterator
 from .agents import AgentError, AgentRequest, AgentRegistry, TextDelta, TextReplace, ToolProgress
 from .config import Settings
 from .db import Database, new_id, now_iso
-from .decisions import CARD, Decisions, as_text, is_card, source_card
+from .decisions import CARD, CARD_ONLY, Decisions, as_text, is_card, source_card
 from .errors import ApiError, not_found
 
 log = logging.getLogger("orbit.rooms")
@@ -635,8 +635,12 @@ class RoomService:
             async with asyncio.timeout(self._settings.agent_timeout_seconds):
                 async for event in agent.stream_reply(request):
                     if isinstance(event, TextDelta):
+                        held = _is_card_only("".join(parts))
                         parts.append(event.text)
-                        self._publish(room_id, ("delta", {"message_id": reply_id, "text": event.text}))
+                        if _is_card_only("".join(parts)):
+                            continue  # perhaps only the marker: wait and see
+                        self._publish(room_id, ("delta", {"message_id": reply_id, "replace": "".join(parts)} if held
+                                                else {"message_id": reply_id, "text": event.text}))
                     elif isinstance(event, TextReplace):
                         parts[:] = [event.text]
                         self._publish(room_id, ("delta", {"message_id": reply_id, "replace": event.text}))
@@ -652,7 +656,7 @@ class RoomService:
             status = "failed"
             raise
         finally:
-            content = ("".join(parts) if "".join(parts).strip() else note).strip()
+            content = ("".join(parts) if "".join(parts).strip() else note).replace(CARD_ONLY, "").strip()
             with self._db.transaction():
                 self._db.execute(
                     "UPDATE room_messages SET content = ?, status = ?, rev = ? WHERE id = ?",
@@ -723,6 +727,12 @@ asked you anything. Nothing you write now is shown. If, and only if, the coaches
 concrete for a game that is not recorded, proposed or dismissed already, call staff_decision_propose once for it, \
 with reported_by set to the coach who said it was agreed. A suggestion, a question, a disagreement or silence is \
 not an agreement: then do nothing. End with NO_REPLY.]"""
+
+
+def _is_card_only(text: str) -> bool:
+    """The marker, or as much of it as has come."""
+    text = text.strip()
+    return bool(text) and CARD_ONLY.startswith(text)
 
 
 def _sse(event: str, data: dict) -> str:

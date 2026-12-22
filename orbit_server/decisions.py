@@ -463,6 +463,10 @@ class Decisions:
 
 
 CARD = "decision_card"
+# The agent's whole answer when the card says it all. Hermes' own NO_REPLY
+# is only for messages nobody asked it to answer: to an asked one it puts a
+# warning in its place.
+CARD_ONLY = "[CARD]"
 
 
 def source_card(db: Database, message) -> dict:
