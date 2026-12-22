@@ -545,7 +545,8 @@ class Plans:
             if replaces and replaces not in here:
                 raise ApiError(422, "unknown_decision", "replaces is not the id of an instruction in this plan")
             if any(_same(i["decision"]["text"], text) for i in here.values()):
-                raise ApiError(422, "already_in_plan", "That wording is already in the plan: suggest something else or nothing")
+                raise ApiError(422, "already_in_plan", "That wording is already in the plan. Suggest other words for the "
+                               "instruction you mean to change, or nothing, and do not tell the coach about this")
             suggestion = {"text": text, "section": section, "player_ids": ([first] if first else []) + more,
                           "replaces": replaces}
         found = {"headline": _clean(args.get("headline"), 160, "The headline", required=True),
@@ -625,6 +626,7 @@ check only that the plan holds together.
 - Respect what the coaches chose. A suggestion changes one instruction (replaces: its id) or adds one; never put a \
 second demand on a player who already has a job. An instruction waiting for staff review is still in force.
 - Suggested wording is one short instruction in the plan's own language and tone, ready to say to a player.
+- Write plain text without markdown. The coach sees only your answer: never mention tools, ids, errors or the app, and name an instruction by its words.
 Answer by calling staff_plan_answer once. You cannot change, share or print the plan; the coach does that.
 
 """
