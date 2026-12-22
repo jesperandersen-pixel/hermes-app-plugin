@@ -108,6 +108,10 @@ class RoomPost(BaseModel):
     idempotency_key: str = Field(min_length=1, max_length=100)
     to_agent: bool = False
     shared: dict[str, Any] | None = None
+    # The message this one answers, in the same room.
+    reply_to: str | None = Field(default=None, max_length=100)
+    # Who the person saw would get it: refused when the staff has changed.
+    audience: list[str] | None = Field(default=None, max_length=100)
 
 
 @router.post("/rooms/{room_id}/messages", summary="Say something in the room")
@@ -115,7 +119,8 @@ async def post_message(room_id: str, body: RoomPost, request: Request, auth: Aut
     from fastapi.responses import JSONResponse
 
     message, new = _rooms(request).post(
-        auth.user_id, room_id, body.text, body.idempotency_key, to_agent=body.to_agent, shared=body.shared
+        auth.user_id, room_id, body.text, body.idempotency_key, to_agent=body.to_agent, shared=body.shared,
+        reply_to=body.reply_to, audience=body.audience
     )
     return JSONResponse(message, status_code=201 if new else 200)
 
@@ -137,10 +142,130 @@ async def room_events(
         return rooms.membership(user_id, room["staff_id"]) is not None
 
     return StreamingResponse(
-        rooms.stream(room_id, after, still_allowed, request.app.state.settings.sse_keepalive_seconds),
+        rooms.stream(room_id, after, still_allowed, request.app.state.settings.sse_keepalive_seconds, user_id),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@router.post("/rooms/{room_id}/dialog/end", summary="Stop the agent answering my messages without being addressed")
+async def end_dialog(room_id: str, request: Request, auth: Auth) -> dict:
+    rooms = _deciding(request)
+    rooms.end_dialog(auth.user_id, room_id)
+    return rooms.state(rooms.room_for(auth.user_id, room_id), auth.user_id)
+
+
+# ---- games and staff decisions (feature "decisions")
+
+
+def _deciding(request: Request) -> RoomService:
+    rooms = _rooms(request)
+    if not rooms.deciding:
+        raise not_found()
+    return rooms
+
+
+@router.get("/staffs/{staff_id}/games", tags=["decisions"], summary="The staff's games, with or without a scout")
+async def games(staff_id: str, request: Request, auth: Auth) -> list[dict]:
+    rooms = _deciding(request)
+    return rooms.decisions.games(_staff_of(request, auth, staff_id))
+
+
+class NewGame(BaseModel):
+    opponent: str = Field(min_length=1, max_length=120)
+    starts_at: str = Field(min_length=10, max_length=40)
+    home: bool | None = None
+
+
+@router.post("/staffs/{staff_id}/games", status_code=201, tags=["decisions"],
+             summary="Write down a game there is no scout for; the same opponent and day is the same game")
+async def new_game(staff_id: str, body: NewGame, request: Request, auth: Auth) -> dict:
+    rooms = _deciding(request)
+    return rooms.decisions.add_game(_staff_of(request, auth, staff_id), auth.user_id, opponent=body.opponent,
+                                    starts_at=body.starts_at, home=body.home)
+
+
+@router.get("/staffs/{staff_id}/games/{game_id}/players", tags=["decisions"], summary="The players in the game's scout")
+async def game_players(staff_id: str, game_id: str, request: Request, auth: Auth) -> list[dict]:
+    book = _deciding(request).decisions
+    game = book.game(_staff_of(request, auth, staff_id), game_id)
+    if game is None:
+        raise not_found("Game")
+    return [{k: p[k] for k in ("id", "number", "name")} for p in book.players(staff_id, game)]
+
+
+@router.get("/staffs/{staff_id}/decisions", tags=["decisions"], summary="Every decision and proposal, newest first")
+async def decisions(staff_id: str, request: Request, auth: Auth, game_id: str | None = None) -> list[dict]:
+    rooms = _deciding(request)
+    return rooms.decisions.all(_staff_of(request, auth, staff_id), game_id)
+
+
+class Call(BaseModel):
+    text: str = Field(min_length=1, max_length=500)
+    side: str = Field(max_length=20)
+    game_id: str = Field(min_length=1, max_length=100)
+    subject_id: str | None = Field(default=None, max_length=100)
+    subject_label: str | None = Field(default=None, max_length=120)
+    source: str | None = Field(default=None, max_length=120)
+
+
+class RecordCall(Call):
+    source_message_id: str | None = Field(default=None, max_length=100)
+    replaces: str | None = Field(default=None, max_length=100)
+    replaces_version: int | None = Field(default=None, ge=1)
+    idempotency_key: str = Field(min_length=1, max_length=100)
+
+
+@router.post("/rooms/{room_id}/staff-decisions", status_code=201, tags=["decisions"],
+             summary="Record a decision myself, without a proposal")
+async def record_decision(room_id: str, body: RecordCall, request: Request, auth: Auth) -> dict:
+    call = body.model_dump(exclude={"idempotency_key"})
+    return _deciding(request).record_decision(auth.user_id, room_id, body.idempotency_key, **call)
+
+
+class ConfirmCall(BaseModel):
+    # What the person saw; another version means someone was first.
+    version: int = Field(ge=1)
+    replaces_version: int | None = Field(default=None, ge=1)
+    edit: Call | None = None
+
+
+class SeenVersion(BaseModel):
+    version: int = Field(ge=1)
+
+
+def _acted(request: Request, decision: dict) -> dict:
+    request.app.state.rooms.show(decision)
+    return decision
+
+
+@router.post("/staffs/{staff_id}/decisions/{decision_id}/confirm", tags=["decisions"],
+             summary="Confirm a proposal, as it is or edited: it becomes the staff's decision")
+async def confirm(staff_id: str, decision_id: str, body: ConfirmCall, request: Request, auth: Auth) -> dict:
+    book = _deciding(request).decisions
+    edit = body.edit.model_dump() if body.edit else None
+    return _acted(request, book.confirm(_staff_of(request, auth, staff_id), decision_id, auth.user_id, body.version,
+                                        edit, body.replaces_version))
+
+
+@router.post("/staffs/{staff_id}/decisions/{decision_id}/dismiss", tags=["decisions"], summary="Dismiss a proposal")
+async def dismiss(staff_id: str, decision_id: str, body: SeenVersion, request: Request, auth: Auth) -> dict:
+    book = _deciding(request).decisions
+    return _acted(request, book.close(_staff_of(request, auth, staff_id), decision_id, auth.user_id, body.version, "dismissed"))
+
+
+@router.post("/staffs/{staff_id}/decisions/{decision_id}/withdraw", tags=["decisions"],
+             summary="Withdraw a decision; it stays in the history")
+async def withdraw(staff_id: str, decision_id: str, body: SeenVersion, request: Request, auth: Auth) -> dict:
+    book = _deciding(request).decisions
+    return _acted(request, book.close(_staff_of(request, auth, staff_id), decision_id, auth.user_id, body.version, "withdrawn"))
+
+
+@router.post("/staffs/{staff_id}/decisions/{decision_id}/keep", tags=["decisions"],
+             summary="The source was corrected and the decision still stands")
+async def keep(staff_id: str, decision_id: str, body: SeenVersion, request: Request, auth: Auth) -> dict:
+    book = _deciding(request).decisions
+    return _acted(request, book.keep(_staff_of(request, auth, staff_id), decision_id, body.version))
 
 
 # ---- library

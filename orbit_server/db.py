@@ -243,6 +243,65 @@ CREATE TABLE IF NOT EXISTS staff_notes (
 );
 CREATE INDEX IF NOT EXISTS staff_notes_subject ON staff_notes(staff_id, subject_id, created_at);
 
+-- A game a coach wrote down because there is no published report for it.
+CREATE TABLE IF NOT EXISTS staff_games (
+    id          TEXT PRIMARY KEY,
+    staff_id    TEXT NOT NULL REFERENCES staffs(id),
+    opponent    TEXT NOT NULL,
+    starts_at   TEXT NOT NULL,
+    home        INTEGER,
+    venue       TEXT,
+    official_id TEXT,
+    created_by  TEXT REFERENCES users(id),
+    created_at  TEXT NOT NULL
+);
+
+-- What a staff has agreed for a game, and what was proposed (decisions.py).
+CREATE TABLE IF NOT EXISTS staff_decisions (
+    id                TEXT PRIMARY KEY,
+    staff_id          TEXT NOT NULL REFERENCES staffs(id),
+    room_id           TEXT NOT NULL REFERENCES rooms(id),
+    message_id        TEXT,
+    source_message_id TEXT,
+    game_id           TEXT NOT NULL,
+    side              TEXT NOT NULL CHECK (side IN ('offense', 'defense', 'other')),
+    text              TEXT NOT NULL,
+    subject_id        TEXT,
+    subject_label     TEXT,
+    source            TEXT,
+    reported_by       TEXT REFERENCES users(id),
+    passive           INTEGER NOT NULL DEFAULT 0,
+    refs              TEXT,
+    view              TEXT,
+    reviewed          TEXT,
+    origin            TEXT NOT NULL CHECK (origin IN ('agent', 'person')),
+    status            TEXT NOT NULL CHECK (status IN
+                      ('proposed', 'dismissed', 'superseded', 'active', 'replaced', 'withdrawn')),
+    version           INTEGER NOT NULL,
+    replaces          TEXT REFERENCES staff_decisions(id),
+    recorded_by       TEXT REFERENCES users(id),
+    recorded_at       TEXT,
+    follow_up         INTEGER NOT NULL DEFAULT 0,
+    closed_by         TEXT REFERENCES users(id),
+    closed_at         TEXT,
+    idempotency_key   TEXT,
+    created_at        TEXT NOT NULL,
+    -- Only a person records.
+    CHECK (status NOT IN ('active', 'replaced', 'withdrawn') OR recorded_by IS NOT NULL),
+    UNIQUE (room_id, recorded_by, idempotency_key)
+);
+CREATE INDEX IF NOT EXISTS staff_decisions_staff ON staff_decisions(staff_id, status);
+CREATE INDEX IF NOT EXISTS staff_decisions_message ON staff_decisions(message_id);
+
+-- Who is talking to the agent in a room with several people, without
+-- naming it each time.
+CREATE TABLE IF NOT EXISTS room_dialogs (
+    room_id TEXT NOT NULL REFERENCES rooms(id),
+    user_id TEXT NOT NULL REFERENCES users(id),
+    last_at TEXT NOT NULL,
+    PRIMARY KEY (room_id, user_id)
+);
+
 CREATE TABLE IF NOT EXISTS room_revs (
     id  INTEGER PRIMARY KEY CHECK (id = 1),
     rev INTEGER NOT NULL
@@ -294,6 +353,10 @@ class Database:
         # A direct room belongs to one member of the staff: only they open it.
         if "member_id" not in {r["name"] for r in self._conn.execute("PRAGMA table_info(rooms)")}:
             self._conn.execute("ALTER TABLE rooms ADD COLUMN member_id TEXT REFERENCES users(id)")
+        # How far the agent has read in a room: a message's own `rev` moves
+        # when it changes, so it cannot tell.
+        if "seen_rev" not in {r["name"] for r in self._conn.execute("PRAGMA table_info(rooms)")}:
+            self._conn.execute("ALTER TABLE rooms ADD COLUMN seen_rev INTEGER")
         self._conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS rooms_direct ON rooms(staff_id, member_id)"
                            " WHERE member_id IS NOT NULL")
         self._conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")

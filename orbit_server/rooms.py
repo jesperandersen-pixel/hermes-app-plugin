@@ -17,6 +17,15 @@ In the staff's room the agent answers only when a message is addressed to it (an
 given to Hermes with the next addressed message as `channel_context`, as
 Hermes' Discord adapter does with its history backfill.
 
+With the "decisions" feature the agent takes part the way a colleague does:
+- One person in the staff: it answers every message; nobody needs to name it.
+- Several: once a person has addressed it, that person's next messages are to
+  it too (a dialogue), until they end it, another person speaks without
+  addressing it, or ten minutes pass.
+- What the others say among themselves is read once, when it has been quiet
+  for a while: one turn in the same Hermes session, whose only visible result
+  can be a proposed decision (see decisions.py).
+
 Turns in one room run one at a time, in order (a queue per room). Every
 message and every change of one gets the next `rev`; a phone that asks for
 rev > N gets everything it missed, and the reply as it is written arrives as
@@ -29,11 +38,13 @@ import asyncio
 import json
 import logging
 import re
+from datetime import UTC, datetime
 from typing import AsyncIterator
 
 from .agents import AgentError, AgentRequest, AgentRegistry, TextDelta, TextReplace, ToolProgress
 from .config import Settings
 from .db import Database, new_id, now_iso
+from .decisions import CARD, Decisions, as_text, is_card, source_card
 from .errors import ApiError, not_found
 
 log = logging.getLogger("orbit.rooms")
@@ -42,6 +53,10 @@ CHAT_PREFIX = "room-"
 CONTEXT_LIMIT = 40  # messages given as context at most
 MAX_TEXT = 20_000
 VIEW_KEYS = ("section", "period", "game")
+QUIET = ""  # in a room's queue instead of a message id: read the discussion
+QUIET_ID = "app-quiet"  # who that turn is from, for the agent's tools
+QUIET_NAME = "FIVE app"
+RECENT_SECONDS = 3600  # a discussion this new is still read after a restart
 VIEW_VALUE = re.compile(r"[A-Za-z0-9_-]{1,60}")
 
 
@@ -55,11 +70,18 @@ class RoomService:
         self._queues: dict[str, asyncio.Queue] = {}
         self._workers: dict[str, asyncio.Task] = {}
         self._listeners: dict[str, set[asyncio.Queue]] = {}
+        self._timers: dict[str, asyncio.Task] = {}
+        self.decisions = Decisions(db, settings.library_dir if "library" in settings.features else None,
+                                   settings.task_timezone)
         db.execute("INSERT OR IGNORE INTO room_revs (id, rev) VALUES (1, 0)")
 
     @property
     def enabled(self) -> bool:
         return "rooms" in self._settings.features
+
+    @property
+    def deciding(self) -> bool:
+        return self.enabled and "decisions" in self._settings.features
 
     # ---- who may do what
 
@@ -176,7 +198,13 @@ class RoomService:
         rows = self._db.all(
             "SELECT m.*, u.name AS sender_name FROM room_messages m LEFT JOIN users u ON u.id = m.sender_id"
             " WHERE m.id = ?", (message_id,))
-        return as_dict(rows[0])
+        return self._full(rows)[0]
+
+    def _full(self, rows: list) -> list[dict]:
+        """The messages, each with the decisions whose card it is, as they
+        are now."""
+        cards = self.decisions.on_messages([r["id"] for r in rows]) if self.deciding else {}
+        return [as_dict(r) | {"decisions": cards.get(r["id"], [])} for r in rows]
 
     def by_key(self, user_id: str, room_id: str, key: str) -> dict | None:
         found = self._db.scalar(
@@ -191,7 +219,7 @@ class RoomService:
             " WHERE m.room_id = ? AND m.rev > ? ORDER BY m.rev LIMIT ?",
             (room_id, after, limit),
         )
-        return [as_dict(r) for r in rows]
+        return self._full(rows)
 
     def addressed(self, text: str) -> bool:
         if not self._settings.require_mention:
@@ -203,7 +231,8 @@ class RoomService:
 
     def post(self, user_id: str, room_id: str, text: str, idempotency_key: str, *,
              to_agent: bool = False, shared: dict | None = None, plain: bool = False,
-             decision_id: str | None = None) -> tuple[dict, bool]:
+             decision_id: str | None = None, reply_to: str | None = None,
+             audience: list[str] | None = None) -> tuple[dict, bool]:
         """Saves a person's message. Returns (message, new): the same key
         from the same person gives the message it already made, so a phone
         that sends again after a lost answer makes one message."""
@@ -216,11 +245,28 @@ class RoomService:
         key = (idempotency_key or "").strip()
         if not key or len(key) > 100:
             raise ApiError(422, "validation_error", "Give an idempotency_key of at most 100 characters")
-        if shared and shared.get("kind") == "context":
-            shared = self._context(room["staff_id"], shared)
+        sent = self.by_key(user_id, room_id, key)
+        if sent:
+            return sent, False
+        if audience is not None and set(audience) != {m["id"] for m in self.members(room["staff_id"])}:
+            # Someone joined or left while the person was looking at who gets it.
+            raise ApiError(409, "audience_changed", "The staff has changed")
+        answered = self._db.one("SELECT * FROM room_messages WHERE id = ? AND room_id = ?", (reply_to, room_id)) \
+            if reply_to else None
+        if reply_to and answered is None:
+            raise ApiError(422, "unknown_reference", "That message is not in this room")
+        if shared and shared.get("kind") in ("context", "share"):
+            shared = self._context(room["staff_id"], shared, user_id, text)
         # `plain`: a line the app writes itself, never a turn for the agent.
         # In a direct room every message is to the agent.
-        to_agent = False if plain else (to_agent or room["member_id"] is not None or self.addressed(text))
+        if plain:
+            to_agent = False
+        elif room["member_id"] is not None:
+            to_agent = True
+        elif self.deciding:
+            to_agent = self._to_agent(room, user_id, text, to_agent, shared, answered)
+        else:
+            to_agent = to_agent or self.addressed(text)
         message_id, now = new_id(), now_iso()
         with self._db.transaction():
             existing = self._db.scalar(
@@ -231,25 +277,205 @@ class RoomService:
                 return self.message(existing), False
             self._db.execute(
                 "INSERT INTO room_messages (rev, id, room_id, sender_id, role, content, status, to_agent, shared,"
-                " decision_id, idempotency_key, created_at) VALUES (?, ?, ?, ?, 'user', ?, 'complete', ?, ?, ?, ?, ?)",
+                " decision_id, idempotency_key, reply_to, created_at)"
+                " VALUES (?, ?, ?, ?, 'user', ?, 'complete', ?, ?, ?, ?, ?, ?)",
                 (self._next_rev(), message_id, room_id, user_id, text, int(to_agent),
-                 json.dumps(shared, ensure_ascii=False) if shared else None, decision_id, key, now),
+                 json.dumps(shared, ensure_ascii=False) if shared else None, decision_id, key,
+                 answered["id"] if answered else None, now),
             )
+            if self.deciding and not plain and room["member_id"] is None:
+                self._note_dialog(room, user_id, to_agent, now)
             self._db.execute("UPDATE rooms SET updated_at = ? WHERE id = ?", (now, room_id))
         self._changed(room_id)
         if to_agent:
             self._enqueue(room["id"], message_id)
+        elif self.deciding and not plain:
+            self._read_when_quiet(room["id"], self._settings.quiet_seconds)
         return self.message(message_id), True
 
-    def _context(self, staff_id: str, shared: dict) -> dict:
+    # ---- who the agent is talking with (feature "decisions")
+
+    def _to_agent(self, room, user_id: str, text: str, asked: bool, shared: dict | None, answered) -> bool:
+        if asked or self.addressed(text) or (answered is not None and answered["role"] == "assistant"):
+            return True
+        if shared and shared.get("kind") == "share":
+            return False  # shown to the staff; asking about it is its own act
+        people = self.members(room["staff_id"])
+        if len(people) == 1:
+            return True
+        if answered is not None and answered["sender_id"] not in (None, user_id):
+            return False  # an answer to a colleague
+        for person in people:
+            first = person["name"].split()[0] if person["name"].split() else ""
+            if person["id"] != user_id and first and re.search(rf"@{re.escape(first)}(?!\w)", text, re.IGNORECASE):
+                return False
+        return self.dialog(room, user_id)["active"]
+
+    def _note_dialog(self, room, user_id: str, to_agent: bool, now: str) -> None:
+        if to_agent:
+            self._db.execute("INSERT INTO room_dialogs (room_id, user_id, last_at) VALUES (?, ?, ?)"
+                             " ON CONFLICT (room_id, user_id) DO UPDATE SET last_at = excluded.last_at",
+                             (room["id"], user_id, now))
+        else:  # the staff is talking among themselves
+            self._db.execute("DELETE FROM room_dialogs WHERE room_id = ?", (room["id"],))
+
+    def dialog(self, room, user_id: str) -> dict:
+        """Whether this person's next message goes to the agent without
+        naming it. With one person in the staff everything does."""
+        last = self._db.scalar("SELECT last_at FROM room_dialogs WHERE room_id = ? AND user_id = ? AND last_at > ?",
+                               (room["id"], user_id, now_iso(-self._settings.dialog_seconds)))
+        if last is None or len(self.members(room["staff_id"])) == 1:
+            return {"active": False, "seconds": 0}
+        since = (datetime.now(UTC) - datetime.fromisoformat(last)).total_seconds()
+        return {"active": True, "seconds": max(0, int(self._settings.dialog_seconds - since))}
+
+    def end_dialog(self, user_id: str, room_id: str) -> None:
+        self.room_for(user_id, room_id)
+        self._db.execute("DELETE FROM room_dialogs WHERE room_id = ? AND user_id = ?", (room_id, user_id))
+        self._changed(room_id)
+
+    def state(self, room, user_id: str) -> dict:
+        """Who is in the room now and whether the agent is listening to this
+        person: sent when it changes."""
+        return {"members": [{"id": m["id"], "name": m["name"], "role": m["role"]} for m in self.members(room["staff_id"])],
+                "dialog": self.dialog(room, user_id)["active"]}
+
+    # ---- decisions
+
+    def staff_room(self, user_id: str, room_id: str):
+        room = self.room_for(user_id, room_id)
+        if room["member_id"] is not None:
+            raise ApiError(422, "staff_room_only", "A staff decision is recorded in the staff's room")
+        return room
+
+    def record_decision(self, user_id: str, room_id: str, key: str, **call) -> dict:
+        """A decision a person records themselves: its card in the room and
+        the decision, both or neither."""
+        room = self.staff_room(user_id, room_id)
+        earlier = self.decisions.by_key(user_id, room_id, key)
+        if earlier:
+            return earlier
+        message_id, now = new_id(), now_iso()
+        with self._db.transaction():
+            d = self.decisions.record(room, user_id, key=key, message_id=message_id, **call)
+            self._db.execute(
+                "INSERT INTO room_messages (rev, id, room_id, sender_id, role, content, status, to_agent, shared,"
+                " idempotency_key, created_at) VALUES (?, ?, ?, ?, 'user', ?, 'complete', 0, ?, ?, ?)",
+                (self._next_rev(), message_id, room_id, user_id, as_text(d), json.dumps({"kind": CARD}), key, now))
+            self._db.execute("UPDATE rooms SET updated_at = ? WHERE id = ?", (now, room_id))
+        self.show(d)
+        return d
+
+    def show(self, decision: dict) -> None:
+        """Sends the card, and the one it took over from, to every phone."""
+        ids = [decision["id"]] + ([decision["replaces"]["id"]] if decision["replaces"] else [])
+        for row in self._db.all(f"SELECT m.id, m.shared, d.id AS decision FROM staff_decisions d JOIN room_messages m"
+                                f" ON m.id = d.message_id WHERE d.id IN ({','.join('?' * len(ids))})", tuple(ids)):
+            if is_card(row["shared"]):
+                text = as_text(self.decisions.get(decision["staff_id"], row["decision"]))
+                self._db.execute("UPDATE room_messages SET content = ? WHERE id = ?", (text, row["id"]))
+            self._db.execute("UPDATE room_messages SET rev = ? WHERE id = ?", (self._next_rev(), row["id"]))
+        self._changed(decision["room_id"])
+
+    def _attach(self, room_id: str, reply_id: str | None) -> None:
+        """Puts what the agent proposed in this turn on its reply, or, when
+        it said nothing, in the room as a card of its own."""
+        if not self.deciding:
+            return
+        new = self._db.all("SELECT id, staff_id FROM staff_decisions WHERE room_id = ? AND message_id IS NULL"
+                           " ORDER BY created_at", (room_id,))
+        if not new:
+            return
+        cards = [self.decisions.get(r["staff_id"], r["id"]) for r in new]
+        text, shared, now = "\n".join(as_text(d) for d in cards), json.dumps({"kind": CARD}), now_iso()
+        with self._db.transaction():
+            if reply_id is None:
+                reply_id = new_id()
+                self._db.execute(
+                    "INSERT INTO room_messages (rev, id, room_id, sender_id, role, content, status, shared, created_at)"
+                    " VALUES (?, ?, ?, NULL, 'assistant', ?, 'complete', ?, ?)",
+                    (self._next_rev(), reply_id, room_id, text, shared, now))
+            else:
+                self._db.execute("UPDATE room_messages SET content = ?, shared = ?, status = 'complete'"
+                                 " WHERE id = ? AND content = ''", (text, shared, reply_id))
+            for d in cards:
+                self._db.execute("UPDATE staff_decisions SET message_id = ? WHERE id = ?", (reply_id, d["id"]))
+                old = self._db.scalar("SELECT message_id FROM staff_decisions WHERE status = 'superseded' AND"
+                                      " room_id = ? AND game_id = ? ORDER BY closed_at DESC", (room_id, d["game"]["id"])) \
+                    if d["game"] else None
+                if old:  # its card now says it was replaced by new wording
+                    self._db.execute("UPDATE room_messages SET rev = ? WHERE id = ?", (self._next_rev(), old))
+
+    # ---- reading the staff's own discussion once it is quiet
+
+    def _read_when_quiet(self, room_id: str, seconds: float) -> None:
+        timer = self._timers.pop(room_id, None)
+        if timer is not None:
+            timer.cancel()
+
+        async def wait() -> None:
+            await asyncio.sleep(seconds)
+            self._timers.pop(room_id, None)
+            self._enqueue(room_id, QUIET)
+
+        try:
+            self._timers[room_id] = asyncio.get_running_loop().create_task(wait())
+        except RuntimeError:  # no server running (the command line)
+            pass
+
+    def resume(self) -> None:
+        """After a restart: a discussion from just before is still read."""
+        if not self.deciding:
+            return
+        for r in self._db.all("SELECT DISTINCT m.room_id FROM room_messages m JOIN rooms r ON r.id = m.room_id"
+                              " WHERE r.member_id IS NULL AND m.role = 'user' AND m.to_agent = 0"
+                              " AND r.seen_rev IS NOT NULL AND m.rev > r.seen_rev AND m.created_at > ?",
+                              (now_iso(-RECENT_SECONDS),)):
+            self._read_when_quiet(r["room_id"], self._settings.quiet_seconds)
+
+    async def _read(self, room_id: str) -> None:
+        """One turn over what the staff said since the agent last read. It
+        stays silent; only a proposal can come of it."""
+        room = self._db.one("SELECT * FROM rooms WHERE id = ?", (room_id,))
+        rows = self._unread(room_id)
+        said = [r for r in rows if len(r["content"].split()) >= 3]
+        if not said or rows[-1]["created_at"] > now_iso(1 - self._settings.quiet_seconds):
+            return  # nothing to read, or they went on talking: a new wait is running
+        now = {d["status"]: [] for d in self.decisions.all(room["staff_id"])}
+        for d in self.decisions.all(room["staff_id"])[:40]:
+            now[d["status"]].append(f"{d['id']}: {as_text(d)}")
+        known = "".join(f"\n{label}: " + " | ".join(now[key]) for key, label in
+                        (("active", "Recorded"), ("proposed", "Already proposed"), ("dismissed", "Dismissed"))
+                        if now.get(key))
+        request = AgentRequest(
+            user_id=QUIET_ID, conversation_id=room_id, chat_id=chat_id(room_id), text=QUIET_TEXT + known,
+            chat_type="group", sender_id=QUIET_ID, sender_name=QUIET_NAME, channel_context=self._lines(rows))
+        try:
+            async with asyncio.timeout(self._settings.agent_timeout_seconds):
+                async for _ in self._agent().stream_reply(request):
+                    pass
+        except (AgentError, TimeoutError) as exc:
+            # Not marked as read: it goes along with the next message to the agent.
+            log.warning("quiet turn failed: %s", getattr(exc, "code", type(exc).__name__))
+        else:
+            self._db.execute("UPDATE rooms SET seen_rev = MAX(COALESCE(seen_rev, 0), ?) WHERE id = ?",
+                             (rows[-1]["rev"], room_id))
+        self._attach(room_id, None)
+        self._changed(room_id)
+
+    # ----
+
+    def _context(self, staff_id: str, shared: dict, user_id: str | None = None, text: str = "") -> dict:
         """What a question is about, as the app sends it: exact versions in
         the staff's own library (a report, a player, stats) and the match.
         Each must exist, so the agent looks up what the coach saw."""
         from .library import Library, LibraryError
 
-        refs = shared.get("refs")
-        if not isinstance(refs, list) or not 1 <= len(refs) <= 6:
-            raise ApiError(422, "validation_error", "A context names 1 to 6 library versions")
+        kind, refs = shared.get("kind"), shared.get("refs")
+        if kind == "share" and not refs:
+            return {"kind": kind, "refs": [], "match_id": None} | self._author(shared, user_id, text)
+        if not isinstance(refs, list) or not 1 <= len(refs) <= 8:
+            raise ApiError(422, "validation_error", "A context names 1 to 8 library versions")
         if "library" not in self._settings.features or self._settings.library_dir is None:
             raise ApiError(422, "unknown_reference", "The staff has no library")
         library, found = Library(self._settings.library_dir), []
@@ -263,7 +489,9 @@ class RoomService:
                 raise ApiError(422, "unknown_reference", "A referenced version is not in the staff's library")
             found.append({"item": v["id"], "version": v["version"], "kind": v["kind"], "title": v["title"]})
         match = shared.get("match_id")
-        context = {"kind": "context", "refs": found, "match_id": str(match)[:100] if match else None}
+        context = {"kind": kind, "refs": found, "match_id": str(match)[:100] if match else None}
+        if kind == "share":
+            context |= self._author(shared, user_id, text)
         # Optional: what part of it was on the screen (section, period, game).
         view = shared.get("view")
         if view is not None:
@@ -273,6 +501,16 @@ class RoomService:
             if view:
                 context["view"] = view
         return context
+
+    def _author(self, shared: dict, user_id: str | None, text: str) -> dict:
+        """Whose words an excerpt from a direct conversation is: the agent's
+        when the person shares them unchanged, else the person's own. Only
+        that is kept, never which conversation or message it came from."""
+        words = self._db.scalar(
+            "SELECT m.content FROM room_messages m JOIN rooms r ON r.id = m.room_id WHERE m.id = ? AND r.member_id = ?"
+            " AND m.role = 'assistant'", (str(shared.get("excerpt_of") or ""), user_id)) or ""
+        same = " ".join(text.split())
+        return {"author": "agent" if same and same in " ".join(words.split()) else "person"}
 
     def from_agent(self, room_id: str, text: str) -> dict | None:
         """A message the agent sent to the room on its own (send_message)."""
@@ -319,7 +557,7 @@ class RoomService:
         while not queue.empty():
             message_id = await queue.get()
             try:
-                await self._turn(room_id, message_id)
+                await (self._read(room_id) if message_id == QUIET else self._turn(room_id, message_id))
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -328,20 +566,45 @@ class RoomService:
     def context_for(self, room_id: str, trigger: dict) -> str | None:
         """What was said in the room since the agent last took part, before
         the message that addresses it: Hermes gets it as channel_context."""
-        last = self._db.scalar(
-            "SELECT MAX(rev) FROM room_messages WHERE room_id = ? AND rev < ? AND (role = 'assistant' OR to_agent = 1)",
-            (room_id, trigger["rev"]),
-        ) or 0
+        rows = self._unread(room_id, trigger["rev"])
+        return self._lines(rows) if rows else None
+
+    def _unread(self, room_id: str, before: int | None = None) -> list:
+        """What people said that the agent has not been given, oldest first."""
+        seen = self._db.scalar("SELECT seen_rev FROM rooms WHERE id = ?", (room_id,))
+        if seen is None:  # a room from before the agent's place was kept
+            seen = self._db.scalar(
+                "SELECT MAX(rev) FROM room_messages WHERE room_id = ? AND rev < ? AND (role = 'assistant' OR to_agent = 1)",
+                (room_id, before or 1 << 62)) or 0
         rows = self._db.all(
-            "SELECT m.content, u.name FROM room_messages m JOIN users u ON u.id = m.sender_id"
+            "SELECT m.*, u.name FROM room_messages m JOIN users u ON u.id = m.sender_id"
             " WHERE m.room_id = ? AND m.role = 'user' AND m.to_agent = 0 AND m.rev > ? AND m.rev < ?"
             " ORDER BY m.rev DESC LIMIT ?",
-            (room_id, last, trigger["rev"], CONTEXT_LIMIT),
+            (room_id, seen, before or 1 << 62, CONTEXT_LIMIT),
         )
-        if not rows:
-            return None
-        lines = [f"[{_safe_name(r['name'])}] {r['content']}" for r in reversed(rows)]
+        return [r for r in reversed(rows) if not is_card(r["shared"])]
+
+    def _lines(self, rows: list) -> str:
+        lines = []
+        for r in rows:
+            shared = json.loads(r["shared"]) if r["shared"] else {}
+            about = context_line(shared) + " " if shared.get("refs") else ""
+            lines.append(f"[{_safe_name(r['name'])}] {about}{r['content']}")
         return "[Recent channel messages]\n" + "\n".join(lines)
+
+    def _about(self, trigger: dict) -> str:
+        """What the message is about, before its words: the source card it
+        carries or answers, and the message it answers."""
+        out = []
+        shared = source_card(self._db, self._db.one("SELECT * FROM room_messages WHERE id = ?", (trigger["id"],)))
+        if shared:
+            out.append(context_line(shared))
+        first = self._db.one("SELECT m.content, u.name FROM room_messages m LEFT JOIN users u ON u.id = m.sender_id"
+                             " WHERE m.id = ?", (trigger["reply_to"],)) if trigger["reply_to"] else None
+        if first is not None and first["content"]:
+            words = " ".join(first["content"].split())
+            out.append(f"[In reply to {_safe_name(first['name'] or 'you')}: \"{words[:400]}\"]")
+        return "\n".join(out)
 
     async def _turn(self, room_id: str, trigger_id: str) -> None:
         trigger = self.message(trigger_id)
@@ -355,14 +618,16 @@ class RoomService:
                 (self._next_rev(), reply_id, room_id, trigger_id, now),
             )
         self._changed(room_id)
-        text = trigger["content"]
-        if (trigger.get("shared") or {}).get("kind") == "context":
-            text = context_line(trigger["shared"]) + "\n\n" + text
+        text, about = trigger["content"], self._about(trigger)
+        if about:
+            text = about + "\n\n" + text
         request = AgentRequest(
             user_id=sender["id"], conversation_id=room_id, chat_id=chat_id(room_id), text=text,
             chat_type="dm" if direct else "group", sender_id=sender["id"], sender_name=sender["name"],
             channel_context=None if direct else self.context_for(room_id, trigger),
         )
+        self._db.execute("UPDATE rooms SET seen_rev = MAX(COALESCE(seen_rev, 0), ?) WHERE id = ?",
+                         (trigger["rev"], room_id))
         parts: list[str] = []
         note, status = "", "complete"
         try:
@@ -394,6 +659,10 @@ class RoomService:
                     (content, status, self._next_rev(), reply_id),
                 )
                 self._db.execute("UPDATE rooms SET updated_at = ? WHERE id = ?", (now_iso(), room_id))
+                # The ten minutes count from the answer.
+                self._db.execute("UPDATE room_dialogs SET last_at = ? WHERE room_id = ? AND user_id = ?",
+                                 (now_iso(), room_id, sender["id"]))
+            self._attach(room_id, reply_id)
             self._changed(room_id)
 
     def _agent(self):
@@ -406,23 +675,30 @@ class RoomService:
             raise AgentError(exc.code, exc.message) from None
 
     async def shutdown(self) -> None:
-        workers = list(self._workers.values())
+        workers = list(self._workers.values()) + list(self._timers.values())
         for worker in workers:
             worker.cancel()
         await asyncio.gather(*workers, return_exceptions=True)
 
-    async def stream(self, room_id: str, after: int, still_allowed, keepalive: float) -> AsyncIterator[str]:
+    async def stream(self, room_id: str, after: int, still_allowed, keepalive: float,
+                     user_id: str | None = None) -> AsyncIterator[str]:
         """Server-sent events: every message with rev > after, then each new
         one or change as it happens, and the reply being written as deltas.
         Ends when `still_allowed()` turns false (device removed, member left)."""
         queue = self.listen(room_id)
         try:
             cursor = after
-            pending = True
+            pending, told = True, None
+            room = self._db.one("SELECT * FROM rooms WHERE id = ?", (room_id,))
             while True:
                 if not still_allowed():
                     yield _sse("gone", {})
                     return
+                if self.deciding and user_id:
+                    now = self.state(room, user_id)
+                    if now != told:
+                        told = now
+                        yield _sse("state", now)
                 if pending:
                     for m in self.messages_after(room_id, cursor):
                         cursor = max(cursor, m["rev"])
@@ -439,6 +715,14 @@ class RoomService:
                     yield _sse(kind, data)
         finally:
             self.stop_listening(room_id, queue)
+
+
+QUIET_TEXT = """\
+[Automatic note from the FIVE app, not from a coach. The staff's own discussion above has gone quiet and nobody \
+asked you anything. Nothing you write now is shown. If, and only if, the coaches clearly agreed on something \
+concrete for a game that is not recorded, proposed or dismissed already, call staff_decision_propose once for it, \
+with reported_by set to the coach who said it was agreed. A suggestion, a question, a disagreement or silence is \
+not an agreement: then do nothing. End with NO_REPLY.]"""
 
 
 def _sse(event: str, data: dict) -> str:

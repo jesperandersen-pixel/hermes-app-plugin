@@ -27,7 +27,7 @@ log = logging.getLogger("orbit.embedded")
 
 OWN = "own"
 OWNER_NAME = "Ejer"
-FEATURES = ("rooms", "library")
+FEATURES = ("rooms", "library", "decisions")
 
 
 def hermes_home() -> Path:
@@ -70,6 +70,8 @@ def settings(home: Path, channel_url: str, key: str) -> Settings:
         mention_names=tuple(_words(env.get("APP_MENTION_NAMES", ""))),
         require_mention=env.get("APP_REQUIRE_MENTION", "true").lower() not in ("false", "0", "no"),
         library_dir=Path(env.get("APP_LIBRARY_DIR") or home / "app-library") if "library" in features else None,
+        quiet_seconds=float(env.get("APP_QUIET_SECONDS") or 90),
+        dialog_seconds=float(env.get("APP_DIALOG_SECONDS") or 600),
         data_dir=home / "app",
         agents={
             OWN: AgentConfig(

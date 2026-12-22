@@ -82,6 +82,7 @@ def create_app(
         task = asyncio.create_task(retire_vpn_peers()) if vpn.enabled else None
         watching = asyncio.create_task(watch_tasks()) if settings.task_watch_seconds > 0 else None
         listening = asyncio.create_task(inbox.run())
+        rooms.resume()
         yield
         for running in (task, watching, listening):
             if running:
