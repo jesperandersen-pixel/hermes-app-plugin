@@ -223,6 +223,11 @@ class AgentRegistry:
     def container_for(self, user_id: str, agent: str | None = None) -> Container:
         """The container of that user's own agent, and of nobody else's."""
         name = self._still_theirs(user_id, agent)
+        return self.container_of(name)
+
+    def container_of(self, name: str | None) -> Container:
+        """An agent's container by its name, for what belongs to no one
+        person (a staff's season)."""
         if name and name in self._containers:
             return self._containers[name]
         config = self._config(name)

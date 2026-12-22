@@ -29,7 +29,10 @@ PUSH = {
     "scout_ready": ("FIVE", "Your scout is ready"),
     "fixture": ("FIVE", "A game on your schedule has changed"),
     "review": ("FIVE", "Review an update to your gameplan"),
+    "test": ("FIVE", "This is your test notification"),
 }
+# Asked for by a coach and not finished yet.
+UNDER_WAY = ("requested", "preparing")
 
 
 def _loads(text: str | None):
@@ -54,8 +57,10 @@ class Season:
 
     def scouts(self, staff_id: str) -> dict[str, dict]:
         """What the job last said about each game's scout."""
-        return {r["game_id"]: {k: r[k] for k in ("state", "problem", "checked_at", "verified_at")}
-                for r in self._db.all("SELECT * FROM staff_scouts WHERE staff_id = ?", (staff_id,))}
+        return {r["game_id"]: {k: r[k] for k in ("state", "problem", "checked_at", "verified_at", "planned_on", "requested_at")}
+                | {"requested_by": {"id": r["requested_by"], "name": r["name"]} if r["requested_by"] else None}
+                for r in self._db.all("SELECT s.*, u.name FROM staff_scouts s LEFT JOIN users u ON u.id = s.requested_by"
+                                      " WHERE s.staff_id = ?", (staff_id,))}
 
     def changes(self, staff_id: str, game_id: str | None = None) -> list[dict]:
         """Newest first, each with the reviews it asked for."""
@@ -81,11 +86,12 @@ class Season:
     # ---- the job writes
 
     def sync(self, staff_id: str, *, season: str, competition_id: str, competition: str, source: str,
-             source_url: str | None, fixtures: list[dict]) -> list[dict]:
+             source_url: str | None, fixtures: list[dict], job: str | None = None) -> list[dict]:
         """The official fixtures as the source has them now: {id, opponent,
         opponent_id, home, venue, starts_at, status, score}. Returns the
         changes to games that were already known; the first time there are
-        none, it is just the schedule."""
+        none, it is just the schedule. `job` is the name of the agent's own
+        task that calls this, so a coach can have it run at once."""
         found, now = [], now_iso()
         with self._db.transaction():
             for f in fixtures:
@@ -121,11 +127,12 @@ class Season:
                      new["venue"], new["starts_at"], new["status"], score.get("for"), score.get("against"),
                      f.get("source_url"), now, now if changed else None))
             self._db.execute(
-                "INSERT INTO staff_seasons (staff_id, season, competition_id, competition, source, source_url, checked_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (staff_id) DO UPDATE SET season = excluded.season,"
+                "INSERT INTO staff_seasons (staff_id, season, competition_id, competition, source, source_url, checked_at, job)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (staff_id) DO UPDATE SET season = excluded.season,"
                 " competition_id = excluded.competition_id, competition = excluded.competition, source = excluded.source,"
-                " source_url = excluded.source_url, checked_at = excluded.checked_at, problem = NULL, problem_at = NULL",
-                (staff_id, season, competition_id, competition, source, source_url, now))
+                " source_url = excluded.source_url, checked_at = excluded.checked_at, problem = NULL, problem_at = NULL,"
+                " job = COALESCE(excluded.job, staff_seasons.job)",
+                (staff_id, season, competition_id, competition, source, source_url, now, job))
             self._adopt(staff_id)
         return found
 
@@ -166,14 +173,55 @@ class Season:
                          (problem[:300], now_iso(), staff_id))
 
     def scout_state(self, staff_id: str, game_id: str, state: str, problem: str | None = None,
-                    verified: bool = False) -> None:
+                    verified: bool = False, planned_on: str | None = None) -> None:
+        """`planned_on` is the day a waiting scout will be begun. A game
+        asked for while the job was looking is not set back to waiting."""
         now = now_iso()
         self._db.execute(
-            "INSERT INTO staff_scouts (staff_id, game_id, state, problem, checked_at, verified_at)"
-            " VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (staff_id, game_id) DO UPDATE SET state = excluded.state,"
-            " problem = excluded.problem, checked_at = excluded.checked_at,"
+            "INSERT INTO staff_scouts (staff_id, game_id, state, problem, checked_at, verified_at, planned_on)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (staff_id, game_id) DO UPDATE SET"
+            " state = CASE WHEN excluded.state = 'waiting' AND staff_scouts.requested_at IS NOT NULL"
+            " THEN 'requested' ELSE excluded.state END,"
+            " problem = excluded.problem, checked_at = excluded.checked_at, planned_on = excluded.planned_on,"
             " verified_at = COALESCE(excluded.verified_at, staff_scouts.verified_at)",
-            (staff_id, game_id, state, problem[:300] if problem else None, now, now if verified else None))
+            (staff_id, game_id, state, problem[:300] if problem else None, now, now if verified else None, planned_on))
+
+    # ---- a scout before its time
+
+    def request(self, staff_id: str, game_id: str, user_id: str | None) -> bool:
+        """Someone asks for the game's scout now. It is one order however
+        many ask: True only when there is something to start."""
+        with self._db.transaction():
+            old = self._db.one("SELECT * FROM staff_scouts WHERE staff_id = ? AND game_id = ?", (staff_id, game_id))
+            now = now_iso()
+            if old is None:
+                self._db.execute("INSERT INTO staff_scouts (staff_id, game_id, state, checked_at, requested_by, requested_at)"
+                                 " VALUES (?, ?, 'requested', ?, ?, ?)", (staff_id, game_id, now, user_id, now))
+                return True
+            busy = old["state"] in UNDER_WAY
+            self._db.execute(
+                "UPDATE staff_scouts SET state = ?, problem = NULL, requested_by = COALESCE(requested_by, ?),"
+                " requested_at = COALESCE(requested_at, ?) WHERE staff_id = ? AND game_id = ?",
+                (old["state"] if busy else "requested", user_id, now, staff_id, game_id))
+            return not busy
+
+    def requested(self, staff_id: str) -> set[str]:
+        """The games whose scout is kept from the day it was asked for."""
+        return {r["game_id"] for r in self._db.all(
+            "SELECT game_id FROM staff_scouts WHERE staff_id = ? AND requested_at IS NOT NULL", (staff_id,))}
+
+    def under_way(self, staff_id: str) -> list[str]:
+        """Asked for, and neither finished nor given up."""
+        return [r["game_id"] for r in self._db.all(
+            "SELECT game_id FROM staff_scouts WHERE staff_id = ? AND requested_at IS NOT NULL"
+            " AND state IN (?, ?)", (staff_id, *UNDER_WAY))]
+
+    def job(self, staff_id: str) -> str | None:
+        return self._db.scalar("SELECT job FROM staff_seasons WHERE staff_id = ?", (staff_id,))
+
+    def staffs_waiting(self) -> list[str]:
+        return [r["staff_id"] for r in self._db.all(
+            "SELECT DISTINCT staff_id FROM staff_scouts WHERE requested_at IS NOT NULL AND state IN (?, ?)", UNDER_WAY)]
 
     def conflict(self, staff_id: str, game_id: str, conflict: dict | None) -> None:
         """Another source has another time. The official one still counts."""
@@ -257,6 +305,16 @@ class Season:
                         "staff_id": staff_id, "game_id": game_id, **({"change_id": change_id} if change_id else {})})
             told += new
         return told
+
+    def tell_me(self, push, staff_id: str, user_id: str, game_id: str | None) -> int:
+        """A test notification to this person's own phones and nobody
+        else's. Returns how many phones that is."""
+        phones = self._db.scalar("SELECT COUNT(*) FROM devices WHERE user_id = ? AND revoked_at IS NULL"
+                                 " AND push_token IS NOT NULL", (user_id,))
+        if phones and self.notify(staff_id, user_id):
+            push.enqueue(user_id, "test", *PUSH["test"], {"staff_id": staff_id, **({"game_id": game_id} if game_id else {})})
+            return phones
+        return 0
 
     def drop_stale(self) -> None:
         """A notification still waiting for someone who has left the staff or

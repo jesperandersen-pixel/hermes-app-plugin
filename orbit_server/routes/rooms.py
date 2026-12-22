@@ -4,6 +4,7 @@ asks GET /v1/capabilities what the agent can do."""
 
 from __future__ import annotations
 
+import asyncio
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Query, Request
@@ -17,6 +18,7 @@ from ..library import Library, LibraryError, summary
 from ..rooms import RoomService
 
 router = APIRouter(tags=["rooms"])
+TEST_DELAY = 10  # seconds, to lock the phone in
 
 
 def _rooms(request: Request) -> RoomService:
@@ -296,6 +298,47 @@ class Notify(BaseModel):
 async def notify(staff_id: str, body: Notify, request: Request, auth: Auth) -> dict:
     book = _season(request)
     return {"notify": book.set_notify(_staff_of(request, auth, staff_id), auth.user_id, body.enabled)}
+
+
+@router.post("/staffs/{staff_id}/notify/test", status_code=202, tags=["season"],
+             summary="Send a test notification to my own phones, and to nobody else")
+async def notify_test(staff_id: str, request: Request, auth: Auth) -> dict:
+    """It is sent after a moment, so the phone can be locked first."""
+    book, state, rooms = _season(request), request.app.state, _deciding(request)
+    _staff_of(request, auth, staff_id)
+    if any(t.get_name() == f"notify-test-{auth.user_id}" for t in state.background):
+        return {"seconds": TEST_DELAY}  # tapped twice: one is on its way
+    ahead = next((g["id"] for g in rooms.decisions.games(staff_id) if g.get("next")), None)
+    if not book.tell_me(state.push, staff_id, auth.user_id, ahead):
+        raise ApiError(409, "no_phone", "Notifications are not on for this phone yet")
+
+    async def send() -> None:
+        await asyncio.sleep(TEST_DELAY)
+        await state.push.dispatch_pending()
+
+    task = asyncio.create_task(send(), name=f"notify-test-{auth.user_id}")
+    state.background.add(task)
+    task.add_done_callback(state.background.discard)
+    return {"seconds": TEST_DELAY}
+
+
+@router.post("/staffs/{staff_id}/games/{game_id}/scout", status_code=202, tags=["season"],
+             summary="Have the agent prepare this game's scout now instead of on its planned day")
+async def request_scout(staff_id: str, game_id: str, request: Request, auth: Auth) -> dict:
+    """Returns the game at once; the agent works on without the app. Asking
+    again, or by another coach, is the same order. From then on the scout is
+    kept up to date until tip-off."""
+    book, rooms = _season(request), _deciding(request)
+    _staff_of(request, auth, staff_id)
+    game = rooms.decisions.game(staff_id, game_id)
+    if game is None:
+        raise not_found("Game")
+    if game["report"] is None:
+        if not game.get("official") or game["status"] != "scheduled" or game["past"] or not game["starts_at"]:
+            raise ApiError(409, "no_scout_possible", "A scout can only be prepared for a confirmed upcoming game")
+        if book.request(staff_id, game["id"], auth.user_id):
+            request.app.state.season_runner.start(staff_id)
+    return rooms.decisions.game(staff_id, game_id)
 
 
 # ---- library

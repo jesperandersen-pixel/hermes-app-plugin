@@ -313,7 +313,8 @@ CREATE TABLE IF NOT EXISTS staff_seasons (
     source_url     TEXT,
     checked_at     TEXT NOT NULL,
     problem        TEXT,
-    problem_at     TEXT
+    problem_at     TEXT,
+    job            TEXT  -- the agent's own task that keeps it, by name
 );
 
 -- The official games. starts_at is a day when the time is not confirmed and
@@ -345,6 +346,9 @@ CREATE TABLE IF NOT EXISTS staff_scouts (
     problem     TEXT,
     checked_at  TEXT NOT NULL,
     verified_at TEXT,
+    planned_on   TEXT,  -- the day the job begins by itself
+    requested_by TEXT REFERENCES users(id),
+    requested_at TEXT,  -- a coach asked for it now; it holds until tip-off
     PRIMARY KEY (staff_id, game_id)
 );
 
@@ -459,6 +463,13 @@ class Database:
         # Which app the phone's push address belongs to, when it says so.
         if "push_topic" not in {r["name"] for r in self._conn.execute("PRAGMA table_info(devices)")}:
             self._conn.execute("ALTER TABLE devices ADD COLUMN push_topic TEXT")
+        # A scout a coach asked for before its time (0.10.0).
+        for table, columns in (("staff_seasons", ("job TEXT",)),
+                               ("staff_scouts", ("planned_on TEXT", "requested_by TEXT", "requested_at TEXT"))):
+            have = {r["name"] for r in self._conn.execute(f"PRAGMA table_info({table})")}
+            for column in columns:
+                if column.split()[0] not in have:
+                    self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
         self._conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS rooms_direct ON rooms(staff_id, member_id)"
                            " WHERE member_id IS NOT NULL")
         self._conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
