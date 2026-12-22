@@ -44,8 +44,9 @@ def _clean(value: str | None, limit: int, what: str, required: bool = False) -> 
 
 
 def _same(a: str, b: str) -> bool:
-    """The same words. Never "nearly": over and under are one word apart."""
-    a, b = (sorted(re.findall(r"\w+", t.casefold())) for t in (a, b))
+    """The same words in the same order. Never "nearly": over and under are one
+    word apart, and "deny #3, help off #9" turned around is another call."""
+    a, b = (re.findall(r"\w+", t.casefold()) for t in (a, b))
     return a == b
 
 
