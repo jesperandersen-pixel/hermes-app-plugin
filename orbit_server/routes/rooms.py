@@ -7,7 +7,7 @@ from __future__ import annotations
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from .. import __version__
@@ -153,7 +153,24 @@ def _library_error(exc: LibraryError) -> ApiError:
 @router.get("/library", tags=["library"], summary="The newest version of each item in a staff's library")
 async def library_items(request: Request, auth: Auth, staff_id: str) -> list[dict]:
     library = _library(request)
-    return library.items(_staff_of(request, auth, staff_id))
+    items = library.items(_staff_of(request, auth, staff_id))
+    for item in items:  # which picture it has now, so an app fetches only new ones
+        image = library.image(staff_id, item["id"])
+        item["image"] = image[2] if image else None
+    return items
+
+
+@router.get("/library/{staff_id}/{item}/image", tags=["library"], summary="The item's picture", response_class=Response)
+async def library_image(staff_id: str, item: str, request: Request, auth: Auth) -> Response:
+    library = _library(request)
+    try:
+        found = library.image(_staff_of(request, auth, staff_id), item)
+    except LibraryError:
+        found = None
+    if found is None:
+        raise not_found("Image")
+    return Response(found[0], media_type=found[1], headers={
+        "ETag": f'"{found[2]}"', "Cache-Control": "private, no-cache", "X-Content-Type-Options": "nosniff"})
 
 
 @router.get("/library/{staff_id}/{item}", tags=["library"], summary="An item, newest version")

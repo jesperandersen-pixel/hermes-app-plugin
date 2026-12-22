@@ -10,10 +10,12 @@ and their own `skill_view` tool; nothing is added to Hermes:
       <staff>/references/<item>.md        the newest version, for reading
       <staff>/references/<item>/v<N>.md   every version, never changed afterwards
       <staff>/references/<item>/v<N>.json the same version with its facts, for the app
+      <staff>/assets/<item>               the item's picture, when it has one (JPEG or PNG)
 
 A version has an id (item and number), a hash of its content, a source, a
 time and, for a decision, what it was based on. A new version never changes
-an old one: a decision keeps pointing at the version it was made on.
+an old one: a decision keeps pointing at the version it was made on. A
+picture is not part of a version: it can be added or replaced at any time.
 """
 
 from __future__ import annotations
@@ -30,6 +32,8 @@ from typing import Any, Iterator
 from .db import now_iso
 
 SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
+IMAGE_TYPES = {b"\xff\xd8\xff": "image/jpeg", b"\x89PNG\r\n\x1a\n": "image/png"}
+MAX_IMAGE = 2_000_000
 KINDS = ("report", "player", "stats", "decision", "note")
 
 
@@ -101,7 +105,33 @@ class Library:
                     out.append(summary(latest))
         return sorted(out, key=lambda i: i["created_at"], reverse=True)
 
+    def image(self, staff: str, item: str) -> tuple[bytes, str, str] | None:
+        """The item's picture: (bytes, media type, short hash)."""
+        path = self._skill(staff) / "assets" / check_slug(item, "item")
+        try:
+            content = path.read_bytes()
+        except OSError:
+            return None
+        kind = image_type(content)
+        return (content, kind, hashlib.sha256(content).hexdigest()[:16]) if kind else None
+
     # ---- writing
+
+    def put_image(self, staff: str, item: str, content: bytes) -> bool:
+        """Sets the item's picture. False when it is the one already there."""
+        check_slug(item, "item")
+        if len(content) > MAX_IMAGE or image_type(content) is None:
+            raise LibraryError("validation_error", "a picture is a JPEG or PNG of at most 2 MB")
+        with self._locked(staff):
+            now = self.image(staff, item)
+            if now and now[0] == content:
+                return False
+            folder = self._skill(staff) / "assets"
+            folder.mkdir(parents=True, exist_ok=True)
+            tmp = folder / f".{item}.tmp"
+            tmp.write_bytes(content)
+            os.replace(tmp, folder / item)
+        return True
 
     def put(self, staff: str, item: str, *, kind: str, title: str, body: str, data: Any = None,
             source: str, created_by: str, match_id: str | None = None, based_on: dict | None = None,
@@ -165,6 +195,10 @@ class Library:
                 lines.append(line)
             lines.append("")
         _replace(self._skill(staff) / "SKILL.md", "\n".join(lines))
+
+
+def image_type(content: bytes) -> str | None:
+    return next((kind for magic, kind in IMAGE_TYPES.items() if content.startswith(magic)), None)
 
 
 def summary(version: dict) -> dict:
