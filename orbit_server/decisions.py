@@ -447,6 +447,8 @@ class Decisions:
                 if changed_game or subject[0] != row["subject_id"]:
                     found, seen = self._basis(staff_id, game, subject[2], None)
                     refs, view = json.dumps(found, ensure_ascii=False) if found else None, None
+            if edit and not any(subject[:2]) and PRONOUN.search(text):
+                raise ApiError(422, "player_required", "Say which player it is about: choose her, or write the name")
             if row["replaces"] and not changed_game:
                 self._replace(staff_id, row["replaces"], replaces_version, user_id, game)
             now = now_iso()
@@ -483,6 +485,8 @@ class Decisions:
                 raise ApiError(422, "unknown_reference", "That message is not in this room")
         if not subject_id and not subject_label and PRONOUN.search(text):
             subject_id = self._meant(staff_id, game, said)
+            if subject_id is None:
+                raise ApiError(422, "player_required", "Say which player it is about: choose her, or write the name")
         subject = self._subject(staff_id, game, subject_id, subject_label)
         refs, view = self._basis(staff_id, game, subject[2], said)
         self._replace(staff_id, replaces, replaces_version, user_id, game)
