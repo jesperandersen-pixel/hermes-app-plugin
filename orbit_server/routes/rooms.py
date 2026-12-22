@@ -5,6 +5,8 @@ asks GET /v1/capabilities what the agent can do."""
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Query, Request
@@ -339,6 +341,180 @@ async def request_scout(staff_id: str, game_id: str, request: Request, auth: Aut
         if book.request(staff_id, game["id"], auth.user_id):
             request.app.state.season_runner.start(staff_id)
     return rooms.decisions.game(staff_id, game_id)
+
+
+# ---- the gameplan (feature "gameplan")
+
+
+def _planning(request: Request, auth, staff_id: str) -> RoomService:
+    rooms = _deciding(request)
+    if not rooms.planning:
+        raise not_found()
+    _staff_of(request, auth, staff_id)
+    return rooms
+
+
+def _planned(rooms: RoomService, staff_id: str, game_id: str, decision: dict) -> dict:
+    """The decision that was made or changed, and the plan it left."""
+    plan = rooms.plans.read(staff_id, game_id)
+    rooms.planned(decision)
+    return {"decision": decision, "plan": plan}
+
+
+@router.get("/staffs/{staff_id}/games/{game_id}/plan", tags=["gameplan"],
+            summary="The game's plan: its active decisions in the staff's order, and its PDF editions")
+async def plan(staff_id: str, game_id: str, request: Request, auth: Auth) -> dict:
+    return _planning(request, auth, staff_id).plans.read(staff_id, game_id)
+
+
+class Basis(BaseModel):
+    via: str = Field(max_length=20)
+    proposed: str | None = Field(default=None, max_length=500)
+    check: str | None = Field(default=None, max_length=100)
+
+
+class NewPoint(BaseModel):
+    text: str = Field(min_length=1, max_length=500)
+    section: str = Field(default="other", max_length=20)
+    players: list[str] | None = Field(default=None, max_length=20)
+    player_label: str | None = Field(default=None, max_length=120)
+    for_players: bool = False
+    basis: Basis | None = None
+    replaces: str | None = Field(default=None, max_length=100)
+    replaces_version: int | None = Field(default=None, ge=1)
+    idempotency_key: str = Field(min_length=1, max_length=100)
+
+
+@router.post("/staffs/{staff_id}/games/{game_id}/plan", status_code=201, tags=["gameplan"],
+             summary="Add one instruction: a staff decision, in my name")
+async def plan_add(staff_id: str, game_id: str, body: NewPoint, request: Request, auth: Auth) -> dict:
+    rooms = _planning(request, auth, staff_id)
+    d = rooms.plans.add(rooms.plan_room(staff_id), auth.user_id, game_id, key=body.idempotency_key,
+                        **body.model_dump(exclude={"idempotency_key"}))
+    return _planned(rooms, staff_id, game_id, d)
+
+
+class PlanOrder(BaseModel):
+    order: list[str] = Field(max_length=200)
+    revision: int = Field(ge=0)
+
+
+@router.put("/staffs/{staff_id}/games/{game_id}/plan/order", tags=["gameplan"],
+            summary="Put the instructions in another order; not a new decision")
+async def plan_order(staff_id: str, game_id: str, body: PlanOrder, request: Request, auth: Auth) -> dict:
+    rooms = _planning(request, auth, staff_id)
+    rooms.plans.order(staff_id, auth.user_id, game_id, body.order, body.revision)
+    now = rooms.plans.read(staff_id, game_id)
+    rooms._changed(rooms.plan_room(staff_id)["id"])
+    return now
+
+
+class ChangePoint(BaseModel):
+    version: int = Field(ge=1)
+    mark: int = Field(ge=1)
+    text: str | None = Field(default=None, min_length=1, max_length=500)
+    section: str | None = Field(default=None, max_length=20)
+    players: list[str] | None = Field(default=None, max_length=20)
+    player_label: str | None = Field(default=None, max_length=120)
+    # Left out while the wording changes: for the staff only again.
+    for_players: bool | None = None
+    basis: Basis | None = None
+    idempotency_key: str = Field(min_length=1, max_length=100)
+
+
+@router.patch("/staffs/{staff_id}/games/{game_id}/plan/{decision_id}", tags=["gameplan"],
+              summary="Change one instruction; new words or another player replace the decision, with history")
+async def plan_change(staff_id: str, game_id: str, decision_id: str, body: ChangePoint, request: Request, auth: Auth) -> dict:
+    rooms = _planning(request, auth, staff_id)
+    d = rooms.plans.change(rooms.plan_room(staff_id), auth.user_id, game_id, decision_id, key=body.idempotency_key,
+                           **body.model_dump(exclude={"idempotency_key"}))
+    return _planned(rooms, staff_id, game_id, d)
+
+
+@router.post("/staffs/{staff_id}/games/{game_id}/plan/{decision_id}/remove", tags=["gameplan"],
+             summary="Take one instruction out; it stays in the history")
+async def plan_remove(staff_id: str, game_id: str, decision_id: str, body: SeenVersion, request: Request, auth: Auth) -> dict:
+    rooms = _planning(request, auth, staff_id)
+    d = rooms.plans.remove(staff_id, auth.user_id, game_id, decision_id, body.version)
+    return _planned(rooms, staff_id, game_id, d)
+
+
+class RestorePoint(BaseModel):
+    instead_of: str | None = Field(default=None, max_length=100)
+    instead_version: int | None = Field(default=None, ge=1)
+    idempotency_key: str = Field(min_length=1, max_length=100)
+
+
+@router.post("/staffs/{staff_id}/games/{game_id}/plan/{decision_id}/restore", status_code=201, tags=["gameplan"],
+             summary="Undo: decide a removed or replaced instruction again as it stood")
+async def plan_restore(staff_id: str, game_id: str, decision_id: str, body: RestorePoint, request: Request, auth: Auth) -> dict:
+    rooms = _planning(request, auth, staff_id)
+    d = rooms.plans.restore(rooms.plan_room(staff_id), auth.user_id, game_id, decision_id, key=body.idempotency_key,
+                            instead_of=body.instead_of, instead_version=body.instead_version)
+    return _planned(rooms, staff_id, game_id, d)
+
+
+class NewEdition(BaseModel):
+    number: int = Field(ge=1)
+    revision: int = Field(ge=1)
+    audience: str = Field(max_length=20)
+    points: list[str] = Field(min_length=1, max_length=200)
+    pages: int = Field(ge=1, le=100)
+    pdf: str = Field(max_length=14_000_000)  # base64
+    idempotency_key: str = Field(min_length=1, max_length=100)
+
+
+@router.post("/staffs/{staff_id}/games/{game_id}/plan/editions", status_code=201, tags=["gameplan"],
+             summary="Keep a finished PDF for good; refused when the plan has changed since it was made")
+async def plan_publish(staff_id: str, game_id: str, body: NewEdition, request: Request, auth: Auth) -> dict:
+    rooms = _planning(request, auth, staff_id)
+    try:
+        pdf = base64.b64decode(body.pdf, validate=True)
+    except (binascii.Error, ValueError):
+        raise ApiError(422, "validation_error", "pdf is base64") from None
+    edition = rooms.plans.publish(staff_id, auth.user_id, game_id, pdf=pdf, key=body.idempotency_key,
+                                  **body.model_dump(exclude={"idempotency_key", "pdf"}))
+    rooms._changed(rooms.plan_room(staff_id)["id"])
+    return edition
+
+
+@router.get("/staffs/{staff_id}/plan-editions/{edition_id}/file", tags=["gameplan"], summary="The edition's file, byte for byte",
+            response_class=Response)
+async def plan_file(staff_id: str, edition_id: str, request: Request, auth: Auth) -> Response:
+    content, sha = _planning(request, auth, staff_id).plans.pdf(staff_id, edition_id)
+    return Response(content, media_type="application/pdf", headers={
+        "ETag": f'"{sha}"', "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
+
+
+class AskPlan(BaseModel):
+    revision: int = Field(ge=0)
+    question: str | None = Field(default=None, max_length=1000)
+    # The answer it follows up on.
+    follows: str | None = Field(default=None, max_length=100)
+    idempotency_key: str = Field(min_length=1, max_length=100)
+
+
+@router.post("/staffs/{staff_id}/games/{game_id}/plan/checks", status_code=202, tags=["gameplan"],
+             summary="Have the agent look at the plan: what am I missing? It changes nothing")
+async def plan_check(staff_id: str, game_id: str, body: AskPlan, request: Request, auth: Auth) -> dict:
+    rooms = _planning(request, auth, staff_id)
+    check, new = rooms.plans.ask(staff_id, auth.user_id, game_id, revision=body.revision, key=body.idempotency_key,
+                                 question=body.question, follows=body.follows)
+    if new:
+        request.app.state.plan_checks.start(check["id"])
+    return check
+
+
+@router.get("/staffs/{staff_id}/plan-checks/{check_id}", tags=["gameplan"],
+            summary="My check; waits up to `wait` seconds for the answer")
+async def plan_check_answer(staff_id: str, check_id: str, request: Request, auth: Auth,
+                            wait: Annotated[float, Query(ge=0, le=25)] = 0) -> dict:
+    plans = _planning(request, auth, staff_id).plans
+    for _ in range(int(wait * 4)):
+        if plans.check(staff_id, auth.user_id, check_id)["status"] != "running":
+            break
+        await asyncio.sleep(0.25)
+    return plans.check(staff_id, auth.user_id, check_id)
 
 
 # ---- library

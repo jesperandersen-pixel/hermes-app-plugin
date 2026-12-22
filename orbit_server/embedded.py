@@ -27,7 +27,7 @@ log = logging.getLogger("orbit.embedded")
 
 OWN = "own"
 OWNER_NAME = "Ejer"
-FEATURES = ("rooms", "library", "decisions", "season")
+FEATURES = ("rooms", "library", "decisions", "season", "gameplan")
 
 
 def hermes_home() -> Path:

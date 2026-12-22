@@ -18,6 +18,7 @@ from pathlib import Path
 from .db import Database
 from .decisions import CARD_ONLY, SIDES, Decisions
 from .errors import ApiError
+from .plan import CHAT, SECTIONS, Plans
 from .notes import KINDS, SUBJECTS, Notes
 from .rooms import CHAT_PREFIX, QUIET_ID
 
@@ -46,7 +47,8 @@ def where(quiet: bool = False) -> tuple[Database, dict, str | None, Path | None]
     from .embedded import hermes_home, settings
 
     chat = _session("HERMES_SESSION_CHAT_ID")
-    if _session("HERMES_SESSION_PLATFORM") != PLATFORM or not chat.startswith(CHAT_PREFIX):
+    checking = chat.startswith(CHAT)
+    if _session("HERMES_SESSION_PLATFORM") != PLATFORM or not (checking or chat.startswith(CHAT_PREFIX)):
         raise NotHere("These tools work only in a FIVE staff conversation in the app.")
     member = _session("HERMES_SESSION_ACTOR_ID") or _session("HERMES_SESSION_USER_ID")
     s = settings(hermes_home(), "", "")
@@ -55,7 +57,11 @@ def where(quiet: bool = False) -> tuple[Database, dict, str | None, Path | None]
     db = _dbs.get(s.db_path)
     if db is None:
         db = _dbs[s.db_path] = Database(s.db_path)
-    room = db.one("SELECT * FROM rooms WHERE id = ?", (chat[len(CHAT_PREFIX):],))
+    if checking:  # a coach's check of a gameplan: their own, in their staff
+        room = db.one("SELECT thread_id AS id, staff_id, user_id AS member_id FROM staff_plan_checks WHERE id = ?",
+                      (chat[len(CHAT):],))
+    else:
+        room = db.one("SELECT * FROM rooms WHERE id = ?", (chat[len(CHAT_PREFIX):],))
     if room is not None and room["member_id"] is not None:
         # A direct room: only its member posts there (the API checks), and
         # the channel sends its turns as a DM without the member's id.
@@ -154,8 +160,10 @@ def read_decisions(args: dict, **_) -> str:
     except (NotHere, ApiError) as err:
         return _result({"error": str(getattr(err, "message", err))})
 
+    plan = Plans(db, book).for_agent([d["id"] for d in found]) if _on("gameplan") else {}
+
     def some(*status):
-        return [_for_agent(d) for d in found if d["status"] in status][:30]
+        return [_for_agent(d) | plan.get(d["id"], {}) for d in found if d["status"] in status][:30]
 
     return _result({
         "active_staff_decisions": some("active"),
@@ -171,6 +179,8 @@ def read_decisions(args: dict, **_) -> str:
 def propose_decision(args: dict, **_) -> str:
     try:
         db, room, member, library_dir = where(quiet=True)
+        if _session("HERMES_SESSION_CHAT_ID").startswith(CHAT):
+            raise NotHere("The coach is looking at the gameplan itself: put the wording in staff_plan_answer.")
         if room["member_id"] is not None:
             raise NotHere("This is the coach's own conversation. A staff decision is confirmed in Staff: suggest "
                           "they bring it there (Bring to Staff).")
@@ -202,6 +212,18 @@ def add_game(args: dict, **_) -> str:
     except (NotHere, ApiError) as err:
         return _result({"error": str(getattr(err, "message", err))})
     return _result({"game": {k: game[k] for k in ("id", "opponent", "starts_at", "home", "past")}})
+
+
+def answer_plan(args: dict, **_) -> str:
+    chat = _session("HERMES_SESSION_CHAT_ID")
+    try:
+        if not chat.startswith(CHAT):
+            raise NotHere("Only for a check a coach asked for on the gameplan. Here, answer in your own words.")
+        db, _room, _member, library_dir = where()
+        Plans(db, _decisions(db, library_dir)).answer(chat[len(CHAT):], args)
+    except (NotHere, ApiError) as err:
+        return _result({"error": str(getattr(err, "message", err)), "code": getattr(err, "code", "not_here")})
+    return _result({"shown": True, "next": f"The coach sees it now. Your whole answer is the marker {CARD_ONLY} and nothing else"})
 
 
 SAVE_NOTE = {
@@ -345,6 +367,54 @@ ADD_GAME = {
 }
 
 
+ANSWER_PLAN = {
+    "name": "staff_plan_answer",
+    "description": (
+        "Your answer when a coach pressed Check plan on a gameplan, or followed up on it there. Only for that: the "
+        "request itself tells you to use it. The app shows it beside the plan, and the coach alone decides whether "
+        "anything is added. Call it once. English, short, spoken like a coach."),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "headline": {"type": "string", "description": "The one point, at most 12 words: a question ('Who takes #9 "
+                                                          "when we help on #3?') or a plain finding ('I don't see a "
+                                                          "material gap.')."},
+            "text": {"type": "string", "description": "Why, in at most three short sentences."},
+            "evidence": {
+                "type": "array", "maxItems": 4,
+                "description": "Only facts from the scout that bear on this point; leave out when it is about the plan itself.",
+                "items": {"type": "object", "properties": {
+                    "text": {"type": "string", "description": "The fact with its numbers and sample."},
+                    "source": {"type": "string", "description": "Where it is from and which games or dates, e.g. 'KBL box "
+                                                                "scores · 25 Nov, 3 Dec and 19 Dec 2026'."}},
+                    "required": ["text", "source"]}},
+            "suggestion": {
+                "type": "object", "description": "At most one change. Leave out when nothing needs changing.",
+                "properties": {
+                    "call": {"type": "string", "description": "The exact instruction."},
+                    "section": {"type": "string", "enum": list(SECTIONS)},
+                    "player_ids": {"type": "array", "items": {"type": "string"},
+                                   "description": "The opponents it is about, from the scout's roster; the main one first."},
+                    "replaces": {"type": "string", "description": "The id of the instruction it takes the place of. Leave "
+                                                                  "out to add one."}},
+                "required": ["call", "section"]},
+            "ask_next": {"type": "string", "description": "A short question the coach may want to put to you next, in the "
+                                                          "coach's voice, e.g. 'What if we stay home on #9?'. Optional."},
+        },
+        "required": ["headline", "text"],
+    },
+}
+
+
+def _on(feature: str) -> bool:
+    from .embedded import hermes_home, settings
+
+    try:
+        return feature in settings(hermes_home(), "", "").features
+    except Exception:
+        return False
+
+
 def _deciding() -> bool:
     from .embedded import hermes_home, settings
 
@@ -363,6 +433,8 @@ def register(ctx) -> None:
     if _deciding():
         tools += [(READ_DECISIONS, read_decisions, "📋"), (PROPOSE_DECISION, propose_decision, "✅"),
                   (ADD_GAME, add_game, "📅")]
+        if _on("gameplan"):
+            tools.append((ANSWER_PLAN, answer_plan, "🏀"))
     for schema, handler, emoji in tools:
         try:
             ctx.register_tool(name=schema["name"], toolset=TOOLSET, schema=schema, handler=handler,

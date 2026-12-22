@@ -468,9 +468,10 @@ class Decisions:
     def record(self, room, user_id: str, *, text: str, side: str, game_id: str, key: str, message_id: str,
                subject_id: str | None = None, subject_label: str | None = None, source: str | None = None,
                source_message_id: str | None = None, replaces: str | None = None,
-               replaces_version: int | None = None) -> dict:
+               replaces_version: int | None = None, team: bool = False) -> dict:
         """A decision a person writes down without a proposal (inside the
-        caller's transaction, with the card's message)."""
+        caller's transaction, with the card's message). team: the writer saw
+        that it stands for the team, so "her" needs no name."""
         staff_id = room["staff_id"]
         text = _clean(text, MAX_CALL, "The call", required=True)
         if side not in SIDES:
@@ -483,7 +484,7 @@ class Decisions:
             said = self._db.one("SELECT * FROM room_messages WHERE id = ? AND room_id = ?", (source_message_id, room["id"]))
             if said is None:
                 raise ApiError(422, "unknown_reference", "That message is not in this room")
-        if not subject_id and not subject_label and PRONOUN.search(text):
+        if not team and not subject_id and not subject_label and PRONOUN.search(text):
             subject_id = self._meant(staff_id, game, said)
             if subject_id is None:
                 raise ApiError(422, "player_required", "Say which player it is about: choose her, or write the name")

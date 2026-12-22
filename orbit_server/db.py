@@ -401,6 +401,64 @@ CREATE TABLE IF NOT EXISTS staff_told (
     PRIMARY KEY (staff_id, user_id, event_key)
 );
 
+-- What the gameplan adds to a decision (plan.py): its place, its section,
+-- further players and whether the players' copy may have it.
+CREATE TABLE IF NOT EXISTS staff_plan_points (
+    decision_id TEXT PRIMARY KEY REFERENCES staff_decisions(id),
+    section     TEXT NOT NULL,
+    for_players INTEGER NOT NULL,
+    more        TEXT NOT NULL,
+    position    REAL NOT NULL,
+    basis       TEXT,
+    mark        INTEGER NOT NULL,
+    updated_by  TEXT REFERENCES users(id),
+    updated_at  TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS staff_plan_revisions (
+    staff_id   TEXT NOT NULL REFERENCES staffs(id),
+    game_id    TEXT NOT NULL,
+    number     INTEGER NOT NULL,
+    hash       TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (staff_id, game_id, number)
+);
+-- A finished PDF. The file is written once and never again.
+CREATE TABLE IF NOT EXISTS staff_plan_editions (
+    id              TEXT PRIMARY KEY,
+    staff_id        TEXT NOT NULL REFERENCES staffs(id),
+    game_id         TEXT NOT NULL,
+    number          INTEGER NOT NULL,
+    audience        TEXT NOT NULL CHECK (audience IN ('players', 'staff', 'quick')),
+    revision        INTEGER NOT NULL,
+    points          TEXT NOT NULL,
+    scout           TEXT,
+    pages           INTEGER NOT NULL,
+    sha256          TEXT NOT NULL,
+    size            INTEGER NOT NULL,
+    created_by      TEXT NOT NULL REFERENCES users(id),
+    idempotency_key TEXT NOT NULL,
+    created_at      TEXT NOT NULL,
+    UNIQUE (staff_id, game_id, number),
+    UNIQUE (staff_id, created_by, idempotency_key)
+);
+-- A coach asked the agent to look at the plan.
+CREATE TABLE IF NOT EXISTS staff_plan_checks (
+    id              TEXT PRIMARY KEY,
+    thread_id       TEXT NOT NULL,
+    staff_id        TEXT NOT NULL REFERENCES staffs(id),
+    game_id         TEXT NOT NULL,
+    user_id         TEXT NOT NULL REFERENCES users(id),
+    revision        INTEGER NOT NULL,
+    question        TEXT,
+    scout           TEXT,
+    status          TEXT NOT NULL CHECK (status IN ('running', 'done', 'failed')),
+    answer          TEXT,
+    idempotency_key TEXT NOT NULL,
+    created_at      TEXT NOT NULL,
+    done_at         TEXT,
+    UNIQUE (staff_id, user_id, idempotency_key)
+);
+
 CREATE TABLE IF NOT EXISTS room_revs (
     id  INTEGER PRIMARY KEY CHECK (id = 1),
     rev INTEGER NOT NULL

@@ -15,6 +15,7 @@ from .chat import ChatService
 from .config import Settings
 from .db import Database
 from .errors import install_error_handlers
+from .plan import PlanChecks
 from .push import ApnsProvider, LogPushProvider, PushProvider, PushQueue, RelayPushProvider
 from .routes import accounts, agent, approvals, chat, rooms as room_routes
 from .rooms import RoomService
@@ -63,6 +64,8 @@ def create_app(
     vpn.sync()
     rooms = RoomService(db, registry, settings)
     inbox.rooms = rooms
+    rooms.plans.recover()
+    plan_checks = PlanChecks(rooms.plans, rooms._agent, settings.agent_timeout_seconds)
     season_runner = SeasonRunner(rooms.decisions.season, registry, settings.rooms_agent or settings.default_agent)
 
     @asynccontextmanager
@@ -95,6 +98,7 @@ def create_app(
             await push_provider.aclose()
         await chat_service.shutdown()
         await season_runner.shutdown()
+        await plan_checks.shutdown()
         await rooms.shutdown()
         await registry.aclose()
         db.close()
@@ -123,6 +127,7 @@ def create_app(
     app.state.inbox = inbox
     app.state.rooms = rooms
     app.state.season_runner = season_runner
+    app.state.plan_checks = plan_checks
     app.state.background = set()  # running task runs, so they are not collected early
     app.state.pairing_limiter = RateLimiter(settings.pairing_max_failures, settings.pairing_window_seconds)
     app.state.pairing_limiter_global = RateLimiter(

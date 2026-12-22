@@ -46,6 +46,7 @@ from .config import Settings
 from .db import Database, new_id, now_iso
 from .decisions import CARD, CARD_ONLY, Decisions, as_text, is_card, source_card
 from .errors import ApiError, not_found
+from .plan import Plans
 
 log = logging.getLogger("orbit.rooms")
 
@@ -73,6 +74,7 @@ class RoomService:
         self._timers: dict[str, asyncio.Task] = {}
         self.decisions = Decisions(db, settings.library_dir if "library" in settings.features else None,
                                    settings.task_timezone)
+        self.plans = Plans(db, self.decisions, settings.data_dir)
         db.execute("INSERT OR IGNORE INTO room_revs (id, rev) VALUES (1, 0)")
 
     @property
@@ -82,6 +84,10 @@ class RoomService:
     @property
     def deciding(self) -> bool:
         return self.enabled and "decisions" in self._settings.features
+
+    @property
+    def planning(self) -> bool:
+        return self.deciding and "gameplan" in self._settings.features
 
     # ---- who may do what
 
@@ -337,8 +343,25 @@ class RoomService:
     def state(self, room, user_id: str) -> dict:
         """Who is in the room now and whether the agent is listening to this
         person: sent when it changes."""
-        return {"members": [{"id": m["id"], "name": m["name"], "role": m["role"]} for m in self.members(room["staff_id"])],
-                "dialog": self.dialog(room, user_id)["active"]}
+        out = {"members": [{"id": m["id"], "name": m["name"], "role": m["role"]} for m in self.members(room["staff_id"])],
+               "dialog": self.dialog(room, user_id)["active"]}
+        if self.planning:  # another number: a gameplan changed, read it again
+            out["plan"] = self.plans.tick(room["staff_id"])
+        return out
+
+    def plan_room(self, staff_id: str):
+        """The staff's room, which its decisions belong to."""
+        def first():
+            return self._db.one("SELECT * FROM rooms WHERE staff_id = ? AND member_id IS NULL ORDER BY created_at", (staff_id,))
+        if first() is None:
+            self.add_room(staff_id, "Staff")
+        return first()
+
+    def planned(self, decision: dict) -> None:
+        """A gameplan changed: the cards it touches, and every open phone."""
+        self.show(decision)
+        for room in self._db.all("SELECT id FROM rooms WHERE staff_id = ?", (decision["staff_id"],)):
+            self._changed(room["id"])
 
     # ---- decisions
 
@@ -370,7 +393,9 @@ class RoomService:
         """Sends the card, and the one it took over from, to every phone."""
         ids = [decision["id"]] + ([decision["replaces"]["id"]] if decision["replaces"] else [])
         for row in self._db.all(f"SELECT m.id, m.shared, d.id AS decision FROM staff_decisions d JOIN room_messages m"
-                                f" ON m.id = d.message_id WHERE d.id IN ({','.join('?' * len(ids))})", tuple(ids)):
+                                f" ON m.id = d.message_id WHERE d.id IN ({','.join('?' * len(ids))})"
+                                # A card changed in the gameplan keeps its message: its words are the current ones.
+                                " ORDER BY d.status = 'active'", tuple(ids)):
             if is_card(row["shared"]):
                 text = as_text(self.decisions.get(decision["staff_id"], row["decision"]))
                 self._db.execute("UPDATE room_messages SET content = ? WHERE id = ?", (text, row["id"]))
@@ -383,7 +408,7 @@ class RoomService:
         if not self.deciding:
             return
         new = self._db.all("SELECT id, staff_id FROM staff_decisions WHERE room_id = ? AND message_id IS NULL"
-                           " ORDER BY created_at", (room_id,))
+                           " AND recorded_by IS NULL ORDER BY created_at", (room_id,))
         if not new:
             return
         cards = [self.decisions.get(r["staff_id"], r["id"]) for r in new]
