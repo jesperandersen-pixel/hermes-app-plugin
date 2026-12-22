@@ -1,7 +1,7 @@
 name: app
 label: App
 kind: platform
-version: 0.8.2
+version: 0.9.0
 description: >
   The phone app as a Hermes channel. A small HTTP server takes the person's
   messages in and streams what Hermes sends back as events, so the app is a

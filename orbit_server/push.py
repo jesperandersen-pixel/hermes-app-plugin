@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
 from .db import Database, new_id, now_iso
@@ -27,6 +27,7 @@ class Notification:
     body: str
     payload: dict
     device_push_tokens: list[str]
+    topics: dict[str, str] = field(default_factory=dict)  # token -> app, for phones that said which
 
 
 class PushProvider(Protocol):
@@ -72,14 +73,13 @@ class PushQueue:
         sent = 0
         rows = self._db.all("SELECT * FROM push_queue WHERE status = 'queued' ORDER BY created_at")
         for row in rows:
-            tokens = [
-                r["push_token"]
-                for r in self._db.all(
-                    "SELECT push_token FROM devices WHERE user_id = ? AND revoked_at IS NULL"
-                    " AND push_token IS NOT NULL",
-                    (row["user_id"],),
-                )
-            ]
+            taken = self._db.execute(
+                "UPDATE push_queue SET busy_until = ? WHERE id = ? AND status = 'queued'"
+                " AND (busy_until IS NULL OR busy_until < ?)", (now_iso(60), row["id"], now_iso())).rowcount
+            if not taken:
+                continue  # another process is sending it
+            phones = self._db.all("SELECT push_token, push_topic FROM devices WHERE user_id = ? AND revoked_at IS NULL"
+                                  " AND push_token IS NOT NULL", (row["user_id"],))
             notification = Notification(
                 id=row["id"],
                 user_id=row["user_id"],
@@ -87,7 +87,8 @@ class PushQueue:
                 title=row["title"],
                 body=row["body"],
                 payload=json.loads(row["payload"]),
-                device_push_tokens=tokens,
+                device_push_tokens=[p["push_token"] for p in phones],
+                topics={p["push_token"]: p["push_topic"] for p in phones if p["push_topic"]},
             )
             try:
                 await self._provider.send(notification)
@@ -95,7 +96,7 @@ class PushQueue:
                 attempts = row["attempts"] + 1
                 status = "failed" if attempts >= MAX_ATTEMPTS else "queued"
                 self._db.execute(
-                    "UPDATE push_queue SET attempts = ?, status = ?, last_error = ? WHERE id = ?",
+                    "UPDATE push_queue SET attempts = ?, status = ?, last_error = ?, busy_until = NULL WHERE id = ?",
                     (attempts, status, type(exc).__name__, row["id"]),
                 )
                 continue
@@ -231,14 +232,30 @@ class RelayPushProvider:
     async def send(self, notification: Notification) -> None:
         if not notification.device_push_tokens:
             return
+        apps: dict[str | None, list[str]] = {}
+        for token in notification.device_push_tokens[:20]:
+            apps.setdefault(notification.topics.get(token), []).append(token)
+        sent, failed = False, []
+        for topic, tokens in apps.items():
+            result = await self._post(notification, topic, tokens)
+            sent = sent or bool(result.get("sent"))
+            failed += result.get("failed") or []
+            for token in result.get("gone", []):
+                self._forget(token)
+        if failed and not sent:
+            raise RuntimeError("push relay: " + ", ".join(str(f.get("status")) for f in failed))
+
+    async def _post(self, notification: Notification, topic: str | None, tokens: list[str]) -> dict:
         conversation = notification.payload.get("conversation_id")
         body = {
-            "device_tokens": notification.device_push_tokens[:20],
+            "device_tokens": tokens,
             "title": notification.title[:500],
             "body": notification.body[:2000],
             "payload": {"kind": notification.kind, **notification.payload},
             "collapse_id": notification.id[:64],
         }
+        if topic:
+            body["topic"] = topic
         thread = conversation or notification.payload.get("task_id")
         if thread:
             body["thread_id"] = thread
@@ -247,11 +264,7 @@ class RelayPushProvider:
         response = await self._http().post(self._url, json=body, headers={"authorization": f"Bearer {self._key}"})
         if response.status_code != 200:
             raise RuntimeError(f"push relay: {response.status_code}")
-        result = response.json()
-        for token in result.get("gone", []):
-            self._forget(token)
-        if result.get("failed") and not result.get("sent"):
-            raise RuntimeError("push relay: " + ", ".join(str(f.get("status")) for f in result["failed"]))
+        return response.json()
 
     async def aclose(self) -> None:
         if self._client is not None:

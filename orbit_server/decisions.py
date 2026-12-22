@@ -28,10 +28,14 @@ from zoneinfo import ZoneInfo
 from .db import Database, new_id, now_iso
 from .errors import ApiError, not_found
 from .library import Library, LibraryError
+from .season import Season
 
 SIDES = ("offense", "defense", "other")
 MAX_CALL = 500
 MAX_LABEL = 120
+# "Close out short on her" says nothing without who she is.
+PRONOUN = re.compile(r"\b(she|her|hers|he|him|his|hun|hende|hendes|han|ham|hans)\b", re.IGNORECASE)
+AFTER_TIPOFF = 4 * 3600  # a game is over by then, whatever the source has got round to say
 
 
 def _clean(value: str | None, limit: int, what: str, required: bool = False) -> str | None:
@@ -55,14 +59,23 @@ class Decisions:
         self._db = db
         self._library = Library(library_dir) if library_dir else None
         self._tz = ZoneInfo(timezone)
+        self.season = Season(db)
 
     # ---- games
 
     def games(self, staff_id: str) -> list[dict]:
-        """The staff's games, earliest first: those with a published report,
-        and those a coach wrote down. When a report comes for a game that was
-        written down first, they are one game with both ids."""
-        found: list[dict] = []
+        """The staff's games, earliest first: the official ones when a season
+        is kept, those with a published report, and those a coach wrote down.
+        They are one game, with every id, when the official id says so."""
+        scouts = self.season.scouts(staff_id)
+        found: list[dict] = [{
+            "id": f["id"], "ids": [f["id"]], "opponent": f["opponent"], "starts_at": f["starts_at"],
+            "home": bool(f["home"]), "venue": f["venue"], "report": None, "official": True, "status": f["status"],
+            "opponent_id": f["opponent_id"], "source_url": f["source_url"],
+            "score": {"for": f["score_for"], "against": f["score_against"]} if f["score_for"] is not None else None,
+            "conflict": json.loads(f["conflict"]) if f["conflict"] else None, "scout": scouts.get(f["id"]),
+        } for f in self.season.fixtures(staff_id)]
+        official = {g["id"]: g for g in found}
         for item in self._library.items(staff_id) if self._library else []:
             if item["kind"] != "report":
                 continue
@@ -72,6 +85,10 @@ class Decisions:
             if data.get("status") != "published" or not match.get("id"):
                 continue
             home, away = match.get("home") or {}, match.get("away") or {}
+            fixture = official.get(str(match["id"]))
+            if fixture:  # the schedule has the newer time and hall
+                fixture["report"] = {"item": item["id"], "version": item["version"]}
+                continue
             theirs = self._team_of(staff_id, data)
             opponent = away if away.get("id") == theirs else home
             known = theirs in (home.get("id"), away.get("id"))
@@ -83,7 +100,7 @@ class Decisions:
             })
         for row in self._db.all("SELECT * FROM staff_games WHERE staff_id = ? ORDER BY created_at", (staff_id,)):
             twin = next((g for g in found if row["id"] in g["ids"] or row["official_id"] in g["ids"] or (
-                self._day(g["starts_at"]) == self._day(row["starts_at"])
+                not g.get("official") and self._day(g["starts_at"]) == self._day(row["starts_at"])
                 and (g["opponent"] or "").casefold() == row["opponent"].casefold())), None)
             if twin:
                 twin["ids"].append(row["id"])
@@ -92,7 +109,12 @@ class Decisions:
                           "starts_at": row["starts_at"], "home": None if row["home"] is None else bool(row["home"]),
                           "venue": row["venue"], "report": None})
         for g in found:
-            g["past"] = self._past(g["starts_at"])
+            g["past"] = g.get("status") == "final" or self._past(g["starts_at"])
+        if official:
+            ahead = [g for g in found if g.get("status", "scheduled") in ("scheduled", "live") and self._ahead(g)]
+            soon = min(ahead, key=lambda g: self._time(g["starts_at"]), default=None)
+            for g in found:
+                g["next"] = g is soon
         return sorted(found, key=lambda g: self._day(g["starts_at"]) or date.max)
 
     def _team_of(self, staff_id: str, data: dict) -> str | None:
@@ -128,6 +150,14 @@ class Decisions:
             return False
         # A day without a time is over when the day is.
         return when.date() < now.date() if len(text) == 10 else when <= now
+
+    def _ahead(self, g: dict) -> bool:
+        """Not finished yet: a game under way is still the one that counts."""
+        when = self._time(g["starts_at"])
+        if when is None:
+            return False
+        return not g["past"] or (len(g["starts_at"]) > 10
+                                 and (datetime.now(self._tz) - when).total_seconds() < AFTER_TIPOFF)
 
     def game(self, staff_id: str, game_id: str | None) -> dict | None:
         return next((g for g in self.games(staff_id) if game_id in g["ids"]), None) if game_id else None
@@ -222,6 +252,7 @@ class Decisions:
             return []
         games = self.games(staff_id)
         latest = {i["id"]: i for i in self._library.items(staff_id)} if self._library else {}
+        reviews = self.season.reviews_of(staff_id)
 
         def person(user_id):
             return {"id": user_id, "name": self._db.scalar("SELECT name FROM users WHERE id = ?", (user_id,))} \
@@ -241,6 +272,10 @@ class Decisions:
             basis = [x for x in refs if x["kind"] != "report"] or refs
             newer = [{"item": x["item"], "version": latest[x["item"]]["version"], "kind": x["kind"], "title": x["title"]}
                      for x in basis if x["item"] in latest and latest[x["item"]]["version"] > seen.get(x["item"], 0)]
+            asked = reviews.get(r["id"], [])
+            review = next((x for x in asked if x["status"] == "open"), None)
+            if game and game.get("official") and review is None:
+                newer = []  # the season's own job says which changes matter
             out.append({
                 "id": r["id"], "staff_id": staff_id, "room_id": r["room_id"], "status": r["status"],
                 "version": r["version"], "origin": r["origin"],
@@ -256,6 +291,8 @@ class Decisions:
                 "source_message_id": r["source_message_id"], "refs": refs,
                 "view": json.loads(r["view"]) if r["view"] else None,
                 "newer": newer if r["status"] == "active" else [],
+                "review": review if r["status"] == "active" else None,
+                "reviewed": next((x for x in asked if x["status"] == "kept"), None),
             })
         return out
 
@@ -279,8 +316,14 @@ class Decisions:
                 raise ApiError(422, "player_id_required", "Give subject_id. In this game's scout: "
                                + "; ".join(f"#{p['number']} {p['name']} = {p['id']}" for p in same)
                                + (". More than one: ask the coach which." if len(same) > 1 else ""))
-        subject_id, subject_label, player = self._subject(staff_id, game, subject_id, subject_label)
         said, who = self._said(room, reported_by, passive)
+        if not subject_id and not subject_label and PRONOUN.search(text):
+            subject_id = self._meant(staff_id, game, said)
+            if subject_id is None:
+                raise ApiError(422, "player_required", "The call does not say which player it is about. Give subject_id, "
+                               "or subject_label with the name the coach used when the game has no scout. If it is not "
+                               "clear who is meant, ask the coach; never guess.")
+        subject_id, subject_label, player = self._subject(staff_id, game, subject_id, subject_label)
         refs, view = self._basis(staff_id, game, player, said)
         with self._db.transaction():
             for r in self._db.all("SELECT * FROM staff_decisions WHERE staff_id = ? AND status IN"
@@ -333,6 +376,13 @@ class Decisions:
         said = (named or rows or [None])[0]
         return said, said["sender_id"] if said else None
 
+    def _meant(self, staff_id: str, game: dict, said) -> str | None:
+        """Who "her" is: the one player on the source card the message is
+        about. With none or several nobody is taken for granted."""
+        items = {r["item"] for r in source_card(self._db, said).get("refs") or [] if r["kind"] == "player"}
+        found = [p["id"] for p in self.players(staff_id, game) if p["ref"]["item"] in items]
+        return found[0] if len(found) == 1 and len(items) == 1 else None
+
     def _basis(self, staff_id: str, game: dict, player: dict | None, said) -> tuple[list[dict], dict | None]:
         """The exact versions a call rests on: those on the source card of
         the message, else the game's scout and the player as they are now."""
@@ -370,6 +420,7 @@ class Decisions:
         if old["status"] != "active" or old["game_id"] not in game["ids"] or (version is not None and old["version"] != version):
             raise self._stale()
         self._close(old, "replaced", user_id)
+        self.season.settled(old["id"], user_id)
 
     def confirm(self, staff_id: str, decision_id: str, user_id: str, version: int, edit: dict | None = None,
                 replaces_version: int | None = None) -> dict:
@@ -430,6 +481,8 @@ class Decisions:
             said = self._db.one("SELECT * FROM room_messages WHERE id = ? AND room_id = ?", (source_message_id, room["id"]))
             if said is None:
                 raise ApiError(422, "unknown_reference", "That message is not in this room")
+        if not subject_id and not subject_label and PRONOUN.search(text):
+            subject_id = self._meant(staff_id, game, said)
         subject = self._subject(staff_id, game, subject_id, subject_label)
         refs, view = self._basis(staff_id, game, subject[2], said)
         self._replace(staff_id, replaces, replaces_version, user_id, game)
@@ -447,18 +500,27 @@ class Decisions:
             if row["status"] == how and row["closed_by"] == user_id and row["version"] == version + 1:
                 return self.get(staff_id, decision_id)
             self._close(self._take(staff_id, decision_id, was, version), how, user_id)
+            self.season.settled(decision_id, user_id)
         return self.get(staff_id, decision_id)
 
-    def keep(self, staff_id: str, decision_id: str, version: int) -> dict:
+    def keep(self, staff_id: str, decision_id: str, version: int, user_id: str | None = None) -> dict:
         """The source was corrected and the call still stands: what was
-        reviewed is noted; the versions it was made on stay."""
+        reviewed, by whom and when is noted; the call and the versions it was
+        made on stay. A change that came after the person's screen was drawn
+        has raised the version, so it is not waved through with the old one."""
         with self._db.transaction():
+            row = self._row(staff_id, decision_id)
+            last = next(iter(self.season.reviews_of(staff_id).get(decision_id, [])), None)
+            if row["status"] == "active" and row["version"] == version + 1 and last and last["status"] == "kept" \
+                    and (last["closed_by"] or {}).get("id") == user_id:
+                return self.get(staff_id, decision_id)  # sent again after a lost answer
             row = self._take(staff_id, decision_id, "active", version)
             refs = json.loads(row["refs"]) if row["refs"] else []
             latest = {i["id"]: i["version"] for i in self._library.items(staff_id)} if self._library else {}
             reviewed = [r | {"version": latest.get(r["item"], r["version"])} for r in refs]
             self._db.execute("UPDATE staff_decisions SET reviewed = ?, version = version + 1 WHERE id = ?",
                              (json.dumps(reviewed, ensure_ascii=False), decision_id))
+            self.season.kept(decision_id, user_id)
         return self.get(staff_id, decision_id)
 
 

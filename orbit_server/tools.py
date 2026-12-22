@@ -135,6 +135,10 @@ def _for_agent(d: dict) -> dict:
         out["note"] = "Practice follow-up, recorded after the game"
     if d["newer"]:
         out["source_updated"] = [{"item": n["item"], "version": n["version"]} for n in d["newer"]]
+    if d["review"]:
+        out["waiting_for_staff_review"] = {k: d["review"][k] for k in ("question", "reason")}
+    if d["reviewed"]:
+        out["kept_after_review_by"] = (d["reviewed"]["closed_by"] or {}).get("name")
     if d["closed_at"]:
         out |= {"closed_by": (d["closed_by"] or {}).get("name"), "closed_at": d["closed_at"],
                 "replaced_by": d["replaced_by"]}
@@ -160,7 +164,7 @@ def read_decisions(args: dict, **_) -> str:
                              for x in (_for_agent(d),)][:30],
         "dismissed_proposals": some("dismissed"),
         "games": [{k: g[k] for k in ("id", "opponent", "starts_at", "home", "past")} | {"has_scout": bool(g["report"])}
-                  for g in games],
+                  | {k: g[k] for k in ("status", "next", "score", "conflict") if g.get(k)} for g in games],
     })
 
 
@@ -296,7 +300,8 @@ PROPOSE_DECISION = {
         "gameplan', 'we changed that, go under instead'. One coach is enough; never ask for others to agree. Do not "
         "use it for 'I think we should…', 'I noticed…', 'Julie suggested…', a question or a disagreement: discuss "
         "those. First call staff_decisions_read for the game's id and the current decisions. When the new call "
-        "changes a current one, pass that one's id as replaces. If the game, the player or which decision is meant "
+        "changes a current one, pass that one's id as replaces. When it is about one player ('on her'), pass subject_id "
+        "(or subject_label without a scout), so the card names the player. If the game, the player or which decision is meant "
         "is unclear, ask one short question instead. If the game is not on the list, ask for opponent and date and "
         "add it with staff_game_add. Write the call in English, one short, exact instruction with the coach's own "
         "conditions, e.g. 'Go over every ball screen when #3 is the ball handler.'; add nothing they did not say."),

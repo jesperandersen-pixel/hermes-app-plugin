@@ -265,7 +265,37 @@ async def withdraw(staff_id: str, decision_id: str, body: SeenVersion, request: 
              summary="The source was corrected and the decision still stands")
 async def keep(staff_id: str, decision_id: str, body: SeenVersion, request: Request, auth: Auth) -> dict:
     book = _deciding(request).decisions
-    return _acted(request, book.keep(_staff_of(request, auth, staff_id), decision_id, body.version))
+    return _acted(request, book.keep(_staff_of(request, auth, staff_id), decision_id, body.version,
+                                     auth.user_id))
+
+
+# ---- the season (feature "season")
+
+
+def _season(request: Request):
+    rooms = _deciding(request)
+    if "season" not in request.app.state.settings.features:
+        raise not_found()
+    return rooms.decisions.season
+
+
+@router.get("/staffs/{staff_id}/season", tags=["season"],
+            summary="The season the staff follows, what has changed (newest first) and whether I get notifications")
+async def season(staff_id: str, request: Request, auth: Auth) -> dict:
+    book = _season(request)
+    _staff_of(request, auth, staff_id)
+    return {"season": book.about(staff_id), "changes": book.changes(staff_id),
+            "notify": book.notify(staff_id, auth.user_id)}
+
+
+class Notify(BaseModel):
+    enabled: bool
+
+
+@router.put("/staffs/{staff_id}/notify", tags=["season"], summary="Turn my notifications for this staff on or off")
+async def notify(staff_id: str, body: Notify, request: Request, auth: Auth) -> dict:
+    book = _season(request)
+    return {"notify": book.set_notify(_staff_of(request, auth, staff_id), auth.user_id, body.enabled)}
 
 
 # ---- library

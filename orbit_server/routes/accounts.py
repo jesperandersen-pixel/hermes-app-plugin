@@ -150,7 +150,8 @@ async def me(auth: Auth) -> Me:
 @router.put("/me/push-token", status_code=204, tags=["me"], summary="Set or clear this device's push token")
 async def set_push_token(body: SetPushToken, auth: Auth, request: Request) -> Response:
     request.app.state.db.execute(
-        "UPDATE devices SET push_token = ? WHERE id = ?", (body.push_token, auth.device["id"])
+        "UPDATE devices SET push_token = ?, push_topic = ? WHERE id = ?",
+        (body.push_token, body.topic if body.push_token else None, auth.device["id"])
     )
     return Response(status_code=204)
 

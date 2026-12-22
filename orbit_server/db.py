@@ -302,6 +302,101 @@ CREATE TABLE IF NOT EXISTS room_dialogs (
     PRIMARY KEY (room_id, user_id)
 );
 
+-- The season a staff follows (season.py): one row per staff, written by the
+-- agent's own job. Without a row the staff has only its own games.
+CREATE TABLE IF NOT EXISTS staff_seasons (
+    staff_id       TEXT PRIMARY KEY REFERENCES staffs(id),
+    season         TEXT NOT NULL,
+    competition_id TEXT NOT NULL,
+    competition    TEXT NOT NULL,
+    source         TEXT NOT NULL,
+    source_url     TEXT,
+    checked_at     TEXT NOT NULL,
+    problem        TEXT,
+    problem_at     TEXT
+);
+
+-- The official games. starts_at is a day when the time is not confirmed and
+-- empty when there is no date.
+CREATE TABLE IF NOT EXISTS staff_fixtures (
+    staff_id       TEXT NOT NULL REFERENCES staffs(id),
+    competition_id TEXT NOT NULL,
+    id             TEXT NOT NULL,
+    opponent       TEXT NOT NULL,
+    opponent_id    TEXT,
+    home           INTEGER NOT NULL,
+    venue          TEXT,
+    starts_at      TEXT,
+    status         TEXT NOT NULL,
+    score_for      INTEGER,
+    score_against  INTEGER,
+    conflict       TEXT,
+    source_url     TEXT,
+    seen_at        TEXT NOT NULL,
+    changed_at     TEXT,
+    PRIMARY KEY (staff_id, competition_id, id)
+);
+
+-- How far the scout of a game is, as the job last said.
+CREATE TABLE IF NOT EXISTS staff_scouts (
+    staff_id    TEXT NOT NULL REFERENCES staffs(id),
+    game_id     TEXT NOT NULL,
+    state       TEXT NOT NULL,
+    problem     TEXT,
+    checked_at  TEXT NOT NULL,
+    verified_at TEXT,
+    PRIMARY KEY (staff_id, game_id)
+);
+
+-- Something that changed for a game: its place in the schedule, or a new
+-- version of its scout. The event key makes the same event one row.
+CREATE TABLE IF NOT EXISTS staff_changes (
+    id           TEXT PRIMARY KEY,
+    staff_id     TEXT NOT NULL REFERENCES staffs(id),
+    game_id      TEXT NOT NULL,
+    kind         TEXT NOT NULL,
+    event_key    TEXT NOT NULL,
+    report_item  TEXT,
+    from_version INTEGER,
+    to_version   INTEGER,
+    data         TEXT NOT NULL,
+    created_at   TEXT NOT NULL,
+    UNIQUE (staff_id, event_key)
+);
+
+-- A change asks the staff to look at one recorded decision again.
+CREATE TABLE IF NOT EXISTS staff_reviews (
+    id          TEXT PRIMARY KEY,
+    staff_id    TEXT NOT NULL REFERENCES staffs(id),
+    change_id   TEXT NOT NULL REFERENCES staff_changes(id),
+    decision_id TEXT NOT NULL REFERENCES staff_decisions(id),
+    question    TEXT NOT NULL,
+    reason      TEXT NOT NULL,
+    data        TEXT,
+    status      TEXT NOT NULL CHECK (status IN ('open', 'kept', 'closed', 'superseded')),
+    closed_by   TEXT REFERENCES users(id),
+    closed_at   TEXT,
+    created_at  TEXT NOT NULL,
+    UNIQUE (change_id, decision_id)
+);
+
+-- Who wants notifications for a staff (nobody until they ask), and which
+-- events each has been told.
+CREATE TABLE IF NOT EXISTS staff_notify (
+    staff_id   TEXT NOT NULL REFERENCES staffs(id),
+    user_id    TEXT NOT NULL REFERENCES users(id),
+    enabled    INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (staff_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS staff_told (
+    staff_id   TEXT NOT NULL REFERENCES staffs(id),
+    user_id    TEXT NOT NULL REFERENCES users(id),
+    event_key  TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (staff_id, user_id, event_key)
+);
+
 CREATE TABLE IF NOT EXISTS room_revs (
     id  INTEGER PRIMARY KEY CHECK (id = 1),
     rev INTEGER NOT NULL
@@ -357,6 +452,13 @@ class Database:
         # when it changes, so it cannot tell.
         if "seen_rev" not in {r["name"] for r in self._conn.execute("PRAGMA table_info(rooms)")}:
             self._conn.execute("ALTER TABLE rooms ADD COLUMN seen_rev INTEGER")
+        # A notification being sent: the app's server and the agent's own job
+        # both empty the queue, and each row is taken by one of them.
+        if "busy_until" not in {r["name"] for r in self._conn.execute("PRAGMA table_info(push_queue)")}:
+            self._conn.execute("ALTER TABLE push_queue ADD COLUMN busy_until TEXT")
+        # Which app the phone's push address belongs to, when it says so.
+        if "push_topic" not in {r["name"] for r in self._conn.execute("PRAGMA table_info(devices)")}:
+            self._conn.execute("ALTER TABLE devices ADD COLUMN push_topic TEXT")
         self._conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS rooms_direct ON rooms(staff_id, member_id)"
                            " WHERE member_id IS NOT NULL")
         self._conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")

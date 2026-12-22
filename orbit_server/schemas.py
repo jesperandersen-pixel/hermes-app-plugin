@@ -119,6 +119,8 @@ class SetAgent(BaseModel):
 
 class SetPushToken(BaseModel):
     push_token: str | None = Field(default=None, max_length=400)
+    # The app's bundle id, when it is another app than the relay's own.
+    topic: str | None = Field(default=None, max_length=200)
 
 
 class CreateConversation(BaseModel):
