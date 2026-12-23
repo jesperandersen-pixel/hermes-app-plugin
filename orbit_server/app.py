@@ -63,6 +63,7 @@ def create_app(
     vpn = VpnManager(db, settings)
     vpn.sync()
     rooms = RoomService(db, registry, settings)
+    rooms.recover()
     inbox.rooms = rooms
     rooms.alerts.push = push
     push.allowed = rooms.alerts.allowed

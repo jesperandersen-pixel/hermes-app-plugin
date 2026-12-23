@@ -73,7 +73,16 @@ class FileOut:
     data: bytes
 
 
-AgentEvent = TextDelta | ToolProgress | TextReplace | FileOut
+@dataclass(frozen=True)
+class FileLost:
+    """A file the agent sent that could not be fetched: "file_too_large" or
+    "file_unavailable"."""
+
+    filename: str
+    code: str
+
+
+AgentEvent = TextDelta | ToolProgress | TextReplace | Heard | FileOut | FileLost
 
 
 class AgentError(Exception):

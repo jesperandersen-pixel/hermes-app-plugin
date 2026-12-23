@@ -655,6 +655,9 @@ class Database:
         # Which app the phone's push address belongs to, when it says so.
         if "push_topic" not in {r["name"] for r in self._conn.execute("PRAGMA table_info(devices)")}:
             self._conn.execute("ALTER TABLE devices ADD COLUMN push_topic TEXT")
+        # Why something is missing from a message: a file, or the reply itself.
+        if "issues" not in {r["name"] for r in self._conn.execute("PRAGMA table_info(room_messages)")}:
+            self._conn.execute("ALTER TABLE room_messages ADD COLUMN issues TEXT")
         # A scout a coach asked for before its time (0.10.0).
         for table, columns in (("staff_seasons", ("job TEXT",)),
                                ("staff_scouts", ("planned_on TEXT", "requested_by TEXT", "requested_at TEXT"))):

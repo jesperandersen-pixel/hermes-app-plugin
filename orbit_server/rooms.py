@@ -26,6 +26,11 @@ With the "decisions" feature the agent takes part the way a colleague does:
   for a while: one turn in the same Hermes session, whose only visible result
   can be a proposed decision (see decisions.py).
 
+Files (the "files" feature): what the agent sends with a reply becomes the
+reply's own `media` in a direct room, and a person can send it a PDF there.
+Nothing is lost in silence: a file that was not delivered, a reply that was
+stopped and one a restart cut off say so in the message's `issues`.
+
 Turns in one room run one at a time, in order (a queue per room). Every
 message and every change of one gets the next `rev`; a phone that asks for
 rev > N gets everything it missed, and the reply as it is written arrives as
@@ -35,19 +40,26 @@ rev > N gets everything it missed, and the reply as it is written arrives as
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import AsyncIterator
 
-from .agents import AgentAttachment, AgentError, AgentRequest, AgentRegistry, Heard, TextDelta, TextReplace, ToolProgress
+from .agents import (
+    AgentAttachment, AgentError, AgentRegistry, AgentRequest, FileLost, FileOut, Heard, TextDelta, TextReplace, ToolProgress,
+)
+from . import attachments as files
 from .alerts import Alerts
+from .chat import store_reply_file
 from .config import Settings
 from .db import Database, new_id, now_iso
 from .decisions import CARD, CARD_ONLY, Decisions, as_text, is_card, source_card
 from .errors import ApiError, not_found
 from .coaching import Coaching
+from .pdftext import words as pdf_words
 from .plan import Plans
 
 log = logging.getLogger("orbit.rooms")
@@ -55,10 +67,22 @@ log = logging.getLogger("orbit.rooms")
 CHAT_PREFIX = "room-"
 CONTEXT_LIMIT = 40  # messages given as context at most
 MAX_TEXT = 20_000
+MAX_SENT_BYTES = 40 * 1024 * 1024  # in one message: the channel takes 64 MB, and base64 grows a file by a third
+# Why something is missing from a message, in words for an app that does not
+# know the code. {name} is the file.
+ISSUES = {
+    "file_too_large": "{name} was not delivered: it is too large.",
+    "file_unavailable": "{name} was not delivered: it could not be read.",
+    "file_not_shared": "{name} was not delivered: files from the agent only reach a person's own conversation.",
+    "files_off": "{name} was not delivered: files are not turned on for this agent.",
+    "stopped": "Stopped.",
+    "interrupted": "The reply was cut off by a restart. Ask again.",
+}
 VIEW_KEYS = ("section", "period", "game", "until")
 QUIET = ""  # in a room's queue instead of a message id: read the discussion
 QUIET_ID = "app-quiet"  # who that turn is from, for the agent's tools
 QUIET_NAME = "FIVE app"
+ROOM_FILE_TYPES = ("application/pdf",)  # what a person can send besides photos and a voice note
 RECENT_SECONDS = 3600  # a discussion this new is still read after a restart
 VIEW_VALUE = re.compile(r"[A-Za-z0-9_-]{1,60}")
 
@@ -74,6 +98,8 @@ class RoomService:
         self._workers: dict[str, asyncio.Task] = {}
         self._listeners: dict[str, set[asyncio.Queue]] = {}
         self._timers: dict[str, asyncio.Task] = {}
+        self._writing: dict[str, tuple[str, str, asyncio.Task]] = {}  # room -> (reply, who asked, its turn)
+        self._stopped: set[str] = set()  # replies whose person pressed stop
         self.decisions = Decisions(db, settings.library_dir if "library" in settings.features else None,
                                    settings.task_timezone)
         self.plans = Plans(db, self.decisions, settings.data_dir)
@@ -106,6 +132,10 @@ class RoomService:
     @property
     def hearing(self) -> bool:
         return self.enabled and "media" in self._settings.features
+
+    @property
+    def filing(self) -> bool:
+        return self.enabled and "files" in self._settings.features
 
     # ---- who may do what
 
@@ -228,25 +258,47 @@ class RoomService:
         """The messages, each with the decisions whose card it is, as they
         are now."""
         cards = self.decisions.on_messages([r["id"] for r in rows]) if self.deciding else {}
-        media = self._media([r["id"] for r in rows]) if self.hearing else {}
+        media = self._media([r["id"] for r in rows]) if self.hearing or self.filing else {}
         return [as_dict(r) | {"decisions": cards.get(r["id"], [])} | ({"media": media[r["id"]]} if r["id"] in media else {})
                 for r in rows]
 
     def _media(self, message_ids: list[str]) -> dict[str, list[dict]]:
         found: dict[str, list[dict]] = {}
-        for r in self._db.all("SELECT x.message_id, x.heard, a.id, a.media_type, a.size_bytes FROM room_media x"
+        for r in self._db.all("SELECT x.message_id, x.heard, a.id, a.filename, a.media_type, a.size_bytes FROM room_media x"
                               " JOIN attachments a ON a.id = x.attachment_id WHERE x.message_id IN"
                               f" ({','.join('?' * len(message_ids))}) ORDER BY x.place", tuple(message_ids)):
             found.setdefault(r["message_id"], []).append({
-                "id": r["id"], "kind": r["media_type"].split("/")[0], "media_type": r["media_type"],
-                "size_bytes": r["size_bytes"], "heard": r["heard"]})
+                "id": r["id"], "kind": media_kind(r["media_type"]), "media_type": r["media_type"],
+                "filename": r["filename"], "size_bytes": r["size_bytes"], "heard": r["heard"]})
         return found
+
+    def _keep_file(self, room, reply_id: str, out: FileOut) -> dict | None:
+        """A file from the agent becomes part of its reply, in the person's
+        own conversation only. Returns why not, when it is not kept."""
+        name = files.clean_filename(out.filename)
+        if room["member_id"] is None:
+            return issue("file_not_shared", name)
+        if not self.filing:
+            return issue("files_off", name)
+        if not out.data:
+            return issue("file_unavailable", name)
+        if len(out.data) > self._settings.max_attachment_bytes:
+            return issue("file_too_large", name)
+        have = self._db.all("SELECT a.sha256, a.filename FROM room_media x JOIN attachments a ON a.id = x.attachment_id"
+                            " WHERE x.message_id = ?", (reply_id,))
+        if (hashlib.sha256(out.data).hexdigest(), name) in {(r["sha256"], r["filename"]) for r in have}:
+            return None  # the same file handed over twice in one reply
+        with self._db.transaction():
+            attachment_id = store_reply_file(self._db, self._settings, room["member_id"], None, name, out.data)
+            self._db.execute("INSERT INTO room_media (attachment_id, message_id, room_id, place) VALUES (?, ?, ?, ?)",
+                             (attachment_id, reply_id, room["id"], len(have)))
+        return None  # told to the phones with the finished reply
 
     def _take_media(self, user_id: str, room, ids: list[str]) -> list:
         """The uploads a message carries: the person's own, not sent before,
         and only to the agent in their own conversation."""
-        if not self.hearing or room["member_id"] is None:
-            raise ApiError(422, "direct_room_only", "Voice notes and photos go to the agent in your own conversation")
+        if not (self.hearing or self.filing) or room["member_id"] is None:
+            raise ApiError(422, "direct_room_only", "Voice notes, photos and files go to the agent in your own conversation")
         if len(ids) > self._settings.max_attachments_per_message or len(set(ids)) != len(ids):
             raise ApiError(422, "too_many_attachments",
                            f"At most {self._settings.max_attachments_per_message} attachments per message")
@@ -257,9 +309,16 @@ class RoomService:
                 raise not_found("Attachment")
             if row["message_id"] or self._db.one("SELECT 1 FROM room_media WHERE attachment_id = ?", (attachment_id,)):
                 raise ApiError(409, "attachment_already_used", "An attachment can be sent only once")
-            if row["media_type"].split("/")[0] not in ("image", "audio"):
-                raise ApiError(415, "attachment_type_not_allowed", "Only voice notes and photos")
+            if row["media_type"].split("/")[0] in ("image", "audio"):
+                allowed = self.hearing
+            else:
+                allowed = self.filing and row["media_type"] in ROOM_FILE_TYPES
+            if not allowed:
+                raise ApiError(415, "attachment_type_not_allowed",
+                               "Only voice notes, photos and PDF files" if self.filing else "Only voice notes and photos")
             rows.append(row)
+        if sum(r["size_bytes"] for r in rows) > MAX_SENT_BYTES:
+            raise ApiError(413, "attachment_too_large", f"The files in one message can be at most {MAX_SENT_BYTES} bytes together")
         if sum(r["media_type"].startswith("audio/") for r in rows) > 1:
             raise ApiError(422, "too_many_attachments", "One voice note at a time")
         return rows
@@ -595,9 +654,11 @@ class RoomService:
         same = " ".join(text.split())
         return {"author": "agent" if same and same in " ".join(words.split()) else "person"}
 
-    def from_agent(self, room_id: str, text: str) -> dict | None:
-        """A message the agent sent to the room on its own (send_message)."""
-        if self._db.one("SELECT 1 FROM rooms WHERE id = ?", (room_id,)) is None or not text.strip():
+    def from_agent(self, room_id: str, text: str, file: FileOut | FileLost | None = None) -> dict | None:
+        """A message the agent sent to the room on its own (send_message),
+        with or without a file."""
+        room = self._db.one("SELECT * FROM rooms WHERE id = ?", (room_id,))
+        if room is None or not (text.strip() or file):
             return None
         message_id, now = new_id(), now_iso()
         with self._db.transaction():
@@ -607,6 +668,12 @@ class RoomService:
                 (self._next_rev(), message_id, room_id, text.strip(), now),
             )
             self._db.execute("UPDATE rooms SET updated_at = ? WHERE id = ?", (now, room_id))
+        if file is not None:
+            lost = issue(file.code, file.filename) if isinstance(file, FileLost) else self._keep_file(room, message_id, file)
+            if lost:
+                self._db.execute("UPDATE room_messages SET issues = ?, status = ?, rev = ? WHERE id = ?",
+                                 (json.dumps([lost], ensure_ascii=False), "complete" if text.strip() else "failed",
+                                  self._next_rev(), message_id))
         self._changed(room_id)
         return self.message(message_id)
 
@@ -639,12 +706,32 @@ class RoomService:
     async def _work(self, room_id: str, queue: asyncio.Queue) -> None:
         while not queue.empty():
             message_id = await queue.get()
+            # A task of its own, so that stopping one reply leaves the queue alone.
+            turn = asyncio.create_task(self._read(room_id) if message_id == QUIET else self._turn(room_id, message_id))
             try:
-                await (self._read(room_id) if message_id == QUIET else self._turn(room_id, message_id))
+                await turn
             except asyncio.CancelledError:
                 raise
             except Exception:
                 log.exception("room turn crashed")
+
+    def stop(self, user_id: str, room_id: str, message_id: str) -> None:
+        """Stops the reply being written to this person, in Hermes too. The
+        reply is named, so a tap that comes late never stops the next one,
+        and nobody stops what a colleague asked for."""
+        self.room_for(user_id, room_id)
+        reply, asked_by, turn = self._writing.get(room_id) or (None, None, None)
+        if reply != message_id or asked_by != user_id:
+            raise ApiError(409, "no_active_response", "That reply is not being written, or somebody else asked for it")
+        self._stopped.add(reply)
+        turn.cancel()
+
+    def recover(self) -> None:
+        """Replies that were being written when the server stopped are lost,
+        and say so. Files they had already brought stay."""
+        for r in self._db.all("SELECT id FROM room_messages WHERE status = 'streaming'"):
+            self._db.execute("UPDATE room_messages SET status = 'failed', issues = ?, rev = ? WHERE id = ?",
+                             (json.dumps([issue("interrupted")]), self._next_rev(), r["id"]))
 
     def context_for(self, room_id: str, trigger: dict) -> str | None:
         """What was said in the room since the agent last took part, before
@@ -692,7 +779,8 @@ class RoomService:
     async def _turn(self, room_id: str, trigger_id: str) -> None:
         trigger = self.message(trigger_id)
         sender = self._db.one("SELECT id, name FROM users WHERE id = ?", (trigger["sender"]["id"],))
-        direct = self._db.scalar("SELECT member_id FROM rooms WHERE id = ?", (room_id,)) is not None
+        room = self._db.one("SELECT * FROM rooms WHERE id = ?", (room_id,))
+        direct = room["member_id"] is not None
         reply_id, now = new_id(), now_iso()
         with self._db.transaction():
             self._db.execute(
@@ -714,10 +802,15 @@ class RoomService:
         self._db.execute("UPDATE rooms SET seen_rev = MAX(COALESCE(seen_rev, 0), ?) WHERE id = ?",
                          (trigger["rev"], room_id))
         parts: list[str] = []
+        issues: list[dict] = []
         note, status = "", "complete"
+        self._writing[room_id] = (reply_id, sender["id"], asyncio.current_task())
         try:
             agent = self._agent()
             async with asyncio.timeout(self._settings.agent_timeout_seconds):
+                read = [await pdf_words(a.path, a.filename) for a in media if a.media_type == "application/pdf"]
+                if read:
+                    request = replace(request, text="\n\n".join([*read, text]))
                 async for event in agent.stream_reply(request):
                     if isinstance(event, TextDelta):
                         held = _is_card_only("".join(parts))
@@ -731,6 +824,11 @@ class RoomService:
                         self._publish(room_id, ("delta", {"message_id": reply_id, "replace": event.text}))
                     elif isinstance(event, Heard):
                         self._heard(room_id, trigger_id, event.text)
+                    elif isinstance(event, FileOut | FileLost):
+                        lost = issue(event.code, event.filename) if isinstance(event, FileLost) \
+                            else self._keep_file(room, reply_id, event)
+                        if lost and lost not in issues:
+                            issues.append(lost)
                     elif isinstance(event, ToolProgress):
                         if request.voice and event.label.startswith("🎙"):
                             continue  # the words above, shown on the note itself
@@ -743,13 +841,20 @@ class RoomService:
             status = "failed"
         except asyncio.CancelledError:
             status = "failed"
-            raise
+            if reply_id not in self._stopped:
+                issues.append(issue("interrupted"))
+                raise
+            issues.append(issue("stopped"))
         finally:
+            self._writing.pop(room_id, None)
+            self._stopped.discard(reply_id)
             content = ("".join(parts) if "".join(parts).strip() else note).replace(CARD_ONLY, "").strip()
+            if issues and not content and not self._files(reply_id):
+                status = "failed"  # nothing came of it: never an empty answer that looks fine
             with self._db.transaction():
                 self._db.execute(
-                    "UPDATE room_messages SET content = ?, status = ?, rev = ? WHERE id = ?",
-                    (content, status, self._next_rev(), reply_id),
+                    "UPDATE room_messages SET content = ?, status = ?, issues = ?, rev = ? WHERE id = ?",
+                    (content, status, json.dumps(issues, ensure_ascii=False) if issues else None, self._next_rev(), reply_id),
                 )
                 self._db.execute("UPDATE rooms SET updated_at = ? WHERE id = ?", (now_iso(), room_id))
                 # The ten minutes count from the answer.
@@ -788,7 +893,7 @@ class RoomService:
         await asyncio.gather(*workers, return_exceptions=True)
 
     async def stream(self, room_id: str, after: int, still_allowed, keepalive: float,
-                     user_id: str | None = None) -> AsyncIterator[str]:
+                     user_id: str | None = None, files_known: bool = True) -> AsyncIterator[str]:
         """Server-sent events: every message with rev > after, then each new
         one or change as it happens, and the reply being written as deltas.
         Ends when `still_allowed()` turns false (device removed, member left)."""
@@ -809,7 +914,7 @@ class RoomService:
                 if pending:
                     for m in self.messages_after(room_id, cursor):
                         cursor = max(cursor, m["rev"])
-                        yield _sse("message", m)
+                        yield _sse("message", m if files_known else in_words(m))
                     pending = False
                 try:
                     kind, data = await asyncio.wait_for(queue.get(), keepalive)
@@ -846,6 +951,25 @@ def _safe_name(name: str) -> str:
     return re.sub(r"[\[\]\r\n\x00-\x1f]", " ", name or "?").strip() or "?"
 
 
+def media_kind(media_type: str) -> str:
+    kind = media_type.split("/")[0]
+    return kind if kind in ("image", "audio") else "file"
+
+
+def issue(code: str, filename: str | None = None) -> dict:
+    """Something a message is missing: a code for the app, and words."""
+    return {"code": code, "text": ISSUES.get(code, code).format(name=filename or "A file")} \
+        | ({"filename": filename} if filename else {})
+
+
+def in_words(message: dict) -> dict:
+    """The message for an app from before files (it did not ask with
+    files=1): what it cannot show is said in the text, so nothing is empty."""
+    lines = [f"Update the app to open {m['filename']}." for m in message.get("media", []) if m["kind"] == "file"]
+    lines += [i["text"] for i in message.get("issues", [])]
+    return message | {"content": "\n\n".join([message["content"]] * bool(message["content"]) + lines)} if lines else message
+
+
 def as_dict(row) -> dict:
     shared = row["shared"]
     return {
@@ -861,7 +985,7 @@ def as_dict(row) -> dict:
         "shared": json.loads(shared) if shared else None,
         "decision_id": row["decision_id"],
         "created_at": row["created_at"],
-    }
+    } | ({"issues": json.loads(row["issues"])} if row["issues"] else {})
 
 
 def context_line(shared: dict) -> str:

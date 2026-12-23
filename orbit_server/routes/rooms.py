@@ -18,9 +18,10 @@ from ..deps import Auth
 from ..errors import ApiError, not_found
 from ..find import Find
 from ..library import Library, LibraryError, summary
-from ..rooms import RoomService
+from ..rooms import MAX_SENT_BYTES, ROOM_FILE_TYPES, RoomService, in_words
 
 router = APIRouter(tags=["rooms"])
+FILES_NOTE = "1: the app shows files and `issues` itself. Without it they are said in the text."
 TEST_DELAY = 10  # seconds, to lock the phone in
 
 
@@ -49,7 +50,13 @@ def _staff_of(request: Request, auth, staff_id: str) -> str:
 async def capabilities(request: Request, auth: Auth) -> dict:
     settings = request.app.state.settings
     features = sorted(f for f in settings.features if f != "library" or settings.library_dir is not None)
-    return {"version": __version__, "features": features, "scope": auth.user["scope"]}
+    out = {"version": __version__, "features": features, "scope": auth.user["scope"]}
+    if "rooms" in features:
+        out["stop"] = True  # POST /rooms/{id}/stop (0.16.0)
+    if "files" in features:  # the rules the server holds an upload to
+        out["files"] = {"types": list(ROOM_FILE_TYPES), "max_bytes": settings.max_attachment_bytes,
+                        "max_message_bytes": MAX_SENT_BYTES, "max_count": settings.max_attachments_per_message}
+    return out
 
 
 @router.get("/staffs", summary="The staffs I am in")
@@ -101,10 +108,13 @@ async def get_room(room_id: str, request: Request, auth: Auth) -> dict:
 async def room_messages(
     room_id: str, request: Request, auth: Auth,
     after: Annotated[int, Query(ge=0)] = 0, limit: Annotated[int, Query(ge=1, le=500)] = 200,
+    files: Annotated[int, Query(description=FILES_NOTE)] = 0,
 ) -> dict:
     rooms = _rooms(request)
     rooms.room_for(auth.user_id, room_id)
     items = rooms.messages_after(room_id, after, limit)
+    if not files:
+        items = [in_words(m) for m in items]
     return {"items": items, "rev": items[-1]["rev"] if items else after}
 
 
@@ -117,7 +127,7 @@ class RoomPost(BaseModel):
     reply_to: str | None = Field(default=None, max_length=100)
     # Who the person saw would get it: refused when the staff has changed.
     audience: list[str] | None = Field(default=None, max_length=100)
-    # A voice note or photos from POST /attachments, in a direct room only.
+    # A voice note, photos or PDF files from POST /attachments, in a direct room only.
     attachments: list[str] | None = Field(default=None, max_length=20)
 
 
@@ -134,7 +144,8 @@ async def post_message(room_id: str, body: RoomPost, request: Request, auth: Aut
 
 @router.get("/rooms/{room_id}/events", summary="Server-sent events: messages with rev > after, then live")
 async def room_events(
-    room_id: str, request: Request, auth: Auth, after: Annotated[int, Query(ge=0)] = 0
+    room_id: str, request: Request, auth: Auth, after: Annotated[int, Query(ge=0)] = 0,
+    files: Annotated[int, Query(description=FILES_NOTE)] = 0,
 ):
     rooms = _rooms(request)
     room = rooms.room_for(auth.user_id, room_id)
@@ -149,10 +160,22 @@ async def room_events(
         return rooms.membership(user_id, room["staff_id"]) is not None
 
     return StreamingResponse(
-        rooms.stream(room_id, after, still_allowed, request.app.state.settings.sse_keepalive_seconds, user_id),
+        rooms.stream(room_id, after, still_allowed, request.app.state.settings.sse_keepalive_seconds, user_id,
+                     files_known=bool(files)),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+class StopReply(BaseModel):
+    # The reply being written, so that a late tap never stops the next one.
+    message_id: str = Field(min_length=1, max_length=100)
+
+
+@router.post("/rooms/{room_id}/stop", status_code=204, summary="Stop the reply being written to me, in Hermes too")
+async def stop_reply(room_id: str, body: StopReply, request: Request, auth: Auth) -> Response:
+    _rooms(request).stop(auth.user_id, room_id, body.message_id)
+    return Response(status_code=204)
 
 
 @router.post("/rooms/{room_id}/dialog/end", summary="Stop the agent answering my messages without being addressed")

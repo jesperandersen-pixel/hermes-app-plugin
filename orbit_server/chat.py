@@ -41,9 +41,10 @@ log = logging.getLogger("orbit.chat")
 Event = tuple[str, dict]
 
 
-def store_reply_file(db: Database, settings: Settings, user_id: str, message_id: str, filename: str,
-                     data: bytes) -> None:
-    """Keeps a file the agent sent as an attachment of its message."""
+def store_reply_file(db: Database, settings: Settings, user_id: str, message_id: str | None, filename: str,
+                     data: bytes) -> str:
+    """Keeps a file the agent sent as an attachment of its message. A room's
+    message is not in this table: the room binds the file itself (None)."""
     attachment_id = new_id()
     media_type = files.media_type_of_output(data, filename)
     stored_name, sha256 = files.store(settings.attachments_dir, user_id, attachment_id, media_type, data)
@@ -52,6 +53,7 @@ def store_reply_file(db: Database, settings: Settings, user_id: str, message_id:
         " stored_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (attachment_id, user_id, message_id, filename, media_type, len(data), sha256, stored_name, now_iso()),
     )
+    return attachment_id
 
 
 def load_messages(db: Database, rows: list) -> list[Message]:

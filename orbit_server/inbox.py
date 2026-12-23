@@ -19,7 +19,7 @@ import re
 
 import httpx
 
-from .agents import AgentRegistry, HermesChannel
+from .agents import AgentRegistry, FileLost, FileOut, HermesChannel
 from .agents.channel import sse_events
 from .chat import store_reply_file
 from .config import Settings
@@ -104,7 +104,7 @@ class ChannelInbox:
             data, filename = None, None
         elif kind == "file":
             data = await channel.fetch_file(str(event.get("file_id")), event.get("size"))
-            if data is None:
+            if data is None and not str(event.get("chat_id") or "").startswith("room-"):
                 return 0
             text, filename = str(event.get("caption") or "").strip(), str(event.get("name") or "fil")
         else:
@@ -112,9 +112,12 @@ class ChannelInbox:
         chat_id = str(event.get("chat_id") or "")
         if chat_id.startswith("room-"):
             # The agent writes to a room on its own (a cron job, send_message).
-            if self.rooms is None or not text:
+            if self.rooms is None:
                 return 0
-            return 1 if self.rooms.from_agent(chat_id.removeprefix("room-"), text) else 0
+            file = None
+            if filename is not None:
+                file = FileOut(filename, data) if data is not None else FileLost(filename, channel.why_lost(event.get("size")))
+            return 1 if self.rooms.from_agent(chat_id.removeprefix("room-"), text, file) else 0
         saved = 0
         for user_id, conversation_id in self._targets(name, str(event.get("chat_id") or "")):
             message_id = new_id()

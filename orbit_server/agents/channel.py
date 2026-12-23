@@ -18,9 +18,10 @@ from urllib.parse import quote
 
 import httpx
 
-from .base import AgentError, AgentEvent, AgentRequest, FileOut, Heard, TextDelta, TextReplace, ToolProgress
+from .base import AgentError, AgentEvent, AgentRequest, FileLost, FileOut, Heard, TextDelta, TextReplace, ToolProgress
 
 log = logging.getLogger("orbit.channel")
+STOP_SECONDS = 10.0
 
 
 async def sse_events(resp: httpx.Response) -> AsyncIterator[tuple[str | None, str]]:
@@ -54,6 +55,7 @@ class HermesChannel:
         self.base_url = base_url.rstrip("/")
         self._headers = {"Authorization": f"Bearer {api_key}"}
         self._max_file_bytes = max_file_bytes
+        self._stops: dict[str, asyncio.Task] = {}  # chats where Hermes is being stopped
         # The plugin writes a keepalive every 15 s: a minute of silence is a dead line.
         self._client = client or httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0, read=60.0))
 
@@ -80,6 +82,9 @@ class HermesChannel:
             raise AgentError("agent_error", f"The app channel answered {r.status_code}")
         return int(r.json()["seq"])
 
+    def why_lost(self, size: int | None) -> str:
+        return "file_too_large" if size is not None and size > self._max_file_bytes else "file_unavailable"
+
     async def fetch_file(self, file_id: str, size: int | None) -> bytes | None:
         if size is not None and size > self._max_file_bytes:
             return None
@@ -101,6 +106,7 @@ class HermesChannel:
             for a in request.attachments
         ]
         done = False
+        await self._stop_done(chat_id)
         try:
             seq = await self._post(chat_id, request.text, files, request.voice, request)
             url = f"{self.base_url}/v1/events"
@@ -128,8 +134,12 @@ class HermesChannel:
                             yield ToolProgress(label)
                     elif kind == "file":
                         data_bytes = await self.fetch_file(str(event.get("file_id")), event.get("size"))
-                        if data_bytes is not None:
-                            yield FileOut(str(event.get("name") or "fil"), data_bytes)
+                        name = str(event.get("name") or "fil")
+                        if data_bytes is None:
+                            log.warning("a file from the agent was not fetched (%s)", self.why_lost(event.get("size")))
+                            yield FileLost(name, self.why_lost(event.get("size")))
+                        else:
+                            yield FileOut(name, data_bytes)
                     elif kind == "turn.done":
                         done = True
                         outcome = event.get("outcome")
@@ -147,13 +157,30 @@ class HermesChannel:
             if not done:
                 # The person pressed stop: ask Hermes to stop as well, the way
                 # a person on Telegram would.
-                asyncio.create_task(self._stop(chat_id, request))
+                stop = asyncio.create_task(self._stop(chat_id, request))
+                self._stops[chat_id] = stop
+                stop.add_done_callback(lambda t: self._stops.pop(chat_id, None) if self._stops.get(chat_id) is t else None)
             raise
+
+    async def _stop_done(self, chat_id: str) -> None:
+        """A new message waits until the stopped turn has ended in Hermes:
+        else the stop, or that turn's end, could hit the new one."""
+        stop = self._stops.get(chat_id)
+        if stop is not None:
+            await asyncio.wait({stop}, timeout=STOP_SECONDS)
 
     async def _stop(self, chat_id: str, request: AgentRequest | None = None) -> None:
         try:
-            await self._post(chat_id, "/stop", group=request)
-        except (AgentError, httpx.HTTPError) as exc:
+            async with asyncio.timeout(STOP_SECONDS):
+                seq = await self._post(chat_id, "/stop", group=request)
+                params = {"after": str(seq), "chat_id": chat_id}
+                async with self._client.stream("GET", f"{self.base_url}/v1/events", params=params, headers=self._headers) as resp:
+                    async for kind, data in sse_events(resp):
+                        if kind == "turn.done" and json.loads(data).get("outcome") == "cancelled":
+                            return
+        except TimeoutError:
+            log.warning("Hermes did not say that it stopped")
+        except (AgentError, httpx.HTTPError, ValueError) as exc:
             log.warning("stop not delivered: %s", type(exc).__name__)
 
     async def aclose(self) -> None:

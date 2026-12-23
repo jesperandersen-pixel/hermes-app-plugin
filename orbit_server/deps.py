@@ -17,7 +17,8 @@ from .security import hash_secret
 ROOMS_SCOPE = tuple(
     f"/v1/{p}" for p in ("rooms", "library", "staffs", "capabilities", "me", "devices", "health")
 )
-# What they send the agent in their own conversation (feature "media"); every
+# What they send the agent in their own conversation (features
+# "media" and "files"); every
 # upload belongs to the person who made it.
 MEDIA_SCOPE = ("/v1/attachments",)
 
@@ -57,7 +58,7 @@ async def current_principal(
     user = db.one("SELECT * FROM users WHERE id = ? AND disabled_at IS NULL", (device["user_id"],))
     if user is None:
         raise unauthorized
-    reach = ROOMS_SCOPE + (MEDIA_SCOPE if request.app.state.rooms.hearing else ())
+    reach = ROOMS_SCOPE + (MEDIA_SCOPE if request.app.state.rooms.hearing or request.app.state.rooms.filing else ())
     if user["scope"] == "rooms" and not request.url.path.startswith(reach):
         # A staff member reaches the rooms, the staff library and their own
         # devices; nothing of the agent's owner.

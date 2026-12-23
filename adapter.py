@@ -228,9 +228,10 @@ class AppAdapter(BasePlatformAdapter):
         if media_types:
             if all(t.startswith("image/") for t in media_types):
                 kind = MessageType.PHOTO
-            elif bool(body.get("voice")) and any(t.startswith("audio/") for t in media_types) \
-                    and all(t.startswith(("audio/", "image/")) for t in media_types):
-                kind = MessageType.VOICE  # a voice message: Hermes transcribes it, as on Telegram
+            elif bool(body.get("voice")) and any(t.startswith("audio/") for t in media_types):
+                # A voice message: Hermes transcribes it, as on Telegram. Photos
+                # and documents that came along keep their own type.
+                kind = MessageType.VOICE
             else:
                 kind = MessageType.DOCUMENT
         # A room (several people, one session) comes as a group chat with the
