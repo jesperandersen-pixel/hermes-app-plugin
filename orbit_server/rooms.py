@@ -53,7 +53,7 @@ log = logging.getLogger("orbit.rooms")
 CHAT_PREFIX = "room-"
 CONTEXT_LIMIT = 40  # messages given as context at most
 MAX_TEXT = 20_000
-VIEW_KEYS = ("section", "period", "game")
+VIEW_KEYS = ("section", "period", "game", "until")
 QUIET = ""  # in a room's queue instead of a message id: read the discussion
 QUIET_ID = "app-quiet"  # who that turn is from, for the agent's tools
 QUIET_NAME = "FIVE app"
@@ -791,9 +791,13 @@ def context_line(shared: dict) -> str:
     read with staff_library_read (item and version), not the newest."""
     refs = "; ".join(f"{r['kind']} \"{r['title']}\" = {r['item']} v{r['version']}" for r in shared.get("refs") or [])
     match = f"; match {shared['match_id']}" if shared.get("match_id") else ""
-    view = ", ".join(f"{k} {v}" for k, v in (shared.get("view") or {}).items())
+    view = dict(shared.get("view") or {})
+    until = view.pop("until", None)
+    view = ", ".join(f"{k} {v}" for k, v in view.items())
     if view:
         match += f"; the coach is looking at {view}, so answer for that and name the period"
+    if until:
+        match += f"; only games up to {until} count, so leave out everything later and say so"
     return (f"[Asked from the app about: {refs}{match}. Read exactly these versions with staff_library_read "
             "(item and version) and say which version you answer about.]")
 

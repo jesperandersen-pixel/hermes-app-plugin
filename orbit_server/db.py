@@ -459,6 +459,38 @@ CREATE TABLE IF NOT EXISTS staff_plan_checks (
     UNIQUE (staff_id, user_id, idempotency_key)
 );
 
+-- A person's own favorites and watchlists in one staff (find.py). Taken out
+-- ones stay with a time, so an undo puts them back where they were.
+CREATE TABLE IF NOT EXISTS staff_favorites (
+    staff_id   TEXT NOT NULL REFERENCES staffs(id),
+    user_id    TEXT NOT NULL REFERENCES users(id),
+    kind       TEXT NOT NULL CHECK (kind IN ('player', 'club', 'game')),
+    ref        TEXT NOT NULL,
+    label      TEXT NOT NULL,
+    added_at   TEXT NOT NULL,
+    removed_at TEXT,
+    PRIMARY KEY (staff_id, user_id, kind, ref)
+);
+CREATE TABLE IF NOT EXISTS staff_lists (
+    id              TEXT PRIMARY KEY,
+    staff_id        TEXT NOT NULL REFERENCES staffs(id),
+    user_id         TEXT NOT NULL REFERENCES users(id),
+    name            TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    created_at      TEXT NOT NULL,
+    removed_at      TEXT,
+    UNIQUE (staff_id, user_id, idempotency_key)
+);
+CREATE TABLE IF NOT EXISTS staff_list_items (
+    list_id    TEXT NOT NULL REFERENCES staff_lists(id),
+    kind       TEXT NOT NULL CHECK (kind IN ('player', 'club', 'game')),
+    ref        TEXT NOT NULL,
+    label      TEXT NOT NULL,
+    added_at   TEXT NOT NULL,
+    removed_at TEXT,
+    PRIMARY KEY (list_id, kind, ref)
+);
+
 CREATE TABLE IF NOT EXISTS room_revs (
     id  INTEGER PRIMARY KEY CHECK (id = 1),
     rev INTEGER NOT NULL

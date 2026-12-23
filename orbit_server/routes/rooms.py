@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 from .. import __version__
 from ..deps import Auth
 from ..errors import ApiError, not_found
+from ..find import Find
 from ..library import Library, LibraryError, summary
 from ..rooms import RoomService
 
@@ -619,3 +620,77 @@ async def adopt(room_id: str, body: Decision, request: Request, auth: Auth) -> d
         raise _library_error(exc) from None
     message = rooms.note_decision(auth.user_id, room_id, version, body.idempotency_key)
     return {"decision": summary(version), "message": message}
+
+
+# ---- finding things again (feature "find")
+
+
+def _finding(request: Request, auth, staff_id: str) -> Find:
+    rooms = _deciding(request)
+    _library(request)
+    if "find" not in request.app.state.settings.features:
+        raise not_found()
+    _staff_of(request, auth, staff_id)
+    return Find(request.app.state.db, rooms.decisions)
+
+
+@router.get("/staffs/{staff_id}/find", tags=["find"],
+            summary="The staff's players, clubs, games and shared observations, for the app to search in")
+async def find(staff_id: str, request: Request, auth: Auth) -> dict:
+    return _finding(request, auth, staff_id).everything(staff_id, auth.user_id)
+
+
+@router.get("/staffs/{staff_id}/compare", tags=["find"],
+            summary="Two players side by side; for a played game only what was known before it")
+async def compare(staff_id: str, a: str, b: str, request: Request, auth: Auth, game_id: str | None = None) -> dict:
+    return _finding(request, auth, staff_id).compare(staff_id, a, b, game_id)
+
+
+@router.get("/staffs/{staff_id}/saved", tags=["find"], summary="My own favorites and watchlists in this staff")
+async def saved(staff_id: str, request: Request, auth: Auth) -> dict:
+    return _finding(request, auth, staff_id).saved(staff_id, auth.user_id)
+
+
+@router.put("/staffs/{staff_id}/saved/{kind}/{ref}", tags=["find"], summary="Make a player, club or game my favorite")
+async def star(staff_id: str, kind: str, ref: str, request: Request, auth: Auth) -> dict:
+    return _finding(request, auth, staff_id).star(staff_id, auth.user_id, kind, ref, True)
+
+
+@router.delete("/staffs/{staff_id}/saved/{kind}/{ref}", tags=["find"], summary="No longer my favorite")
+async def unstar(staff_id: str, kind: str, ref: str, request: Request, auth: Auth) -> dict:
+    return _finding(request, auth, staff_id).star(staff_id, auth.user_id, kind, ref, False)
+
+
+class NewList(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    kind: str | None = Field(default=None, max_length=20)
+    ref: str | None = Field(default=None, max_length=100)
+    idempotency_key: str = Field(min_length=1, max_length=100)
+
+
+@router.post("/staffs/{staff_id}/watchlists", status_code=201, tags=["find"],
+             summary="A new watchlist of my own, with something in it or empty")
+async def new_list(staff_id: str, body: NewList, request: Request, auth: Auth) -> dict:
+    item = (body.kind, body.ref) if body.kind and body.ref else None
+    return _finding(request, auth, staff_id).new_list(staff_id, auth.user_id, body.name, body.idempotency_key, item)
+
+
+class ChangeList(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    # true removes it, false brings a removed one back.
+    removed: bool | None = None
+
+
+@router.patch("/staffs/{staff_id}/watchlists/{list_id}", tags=["find"], summary="Rename, remove or bring back my watchlist")
+async def change_list(staff_id: str, list_id: str, body: ChangeList, request: Request, auth: Auth) -> dict:
+    return _finding(request, auth, staff_id).change_list(staff_id, auth.user_id, list_id, body.name, body.removed)
+
+
+@router.put("/staffs/{staff_id}/watchlists/{list_id}/{kind}/{ref}", tags=["find"], summary="Put something in my watchlist, once")
+async def list_add(staff_id: str, list_id: str, kind: str, ref: str, request: Request, auth: Auth) -> dict:
+    return _finding(request, auth, staff_id).in_list(staff_id, auth.user_id, list_id, kind, ref, True)
+
+
+@router.delete("/staffs/{staff_id}/watchlists/{list_id}/{kind}/{ref}", tags=["find"], summary="Take something out of my watchlist")
+async def list_remove(staff_id: str, list_id: str, kind: str, ref: str, request: Request, auth: Auth) -> dict:
+    return _finding(request, auth, staff_id).in_list(staff_id, auth.user_id, list_id, kind, ref, False)
