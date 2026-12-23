@@ -38,7 +38,7 @@ log = logging.getLogger("orbit.plan")
 SECTIONS = {"defense": "defense", "offense": "offense", "transition": "other", "matchups": "other",
             "special": "other", "other": "other"}  # section -> the decision's side
 AUDIENCES = ("players", "staff", "quick")
-VIA = ("manual", "scout", "bobby")
+VIA = ("manual", "scout", "bobby", "reuse")  # reuse: an earlier game's plan (coaching.py)
 CHAT = "plan-"  # the agent's session for one check and its follow-ups
 MAX_PDF = 10 * 1024 * 1024
 QUICK = 5  # instructions on the bench sheet
@@ -57,6 +57,7 @@ def _about(subject: dict | None) -> str | None:
 class Plans:
     def __init__(self, db: Database, decisions: Decisions, data_dir: Path | None = None):
         self._db, self.decisions, self._dir = db, decisions, data_dir
+        self.principles = None  # set when the staff keeps them (coaching.py)
 
     # ---- reading
 
@@ -218,6 +219,15 @@ class Plans:
             if check["revision"] != revision:
                 raise plan_changed()  # an answer to another plan
             out["check"] = check["id"]
+        elif via == "reuse":
+            old = self.decisions._row(staff_id, basis.get("source") or "")
+            if old["game_id"] in game["ids"] or old["status"] not in ("active", "replaced", "withdrawn"):
+                raise ApiError(422, "unknown_reference", "That is not an instruction of an earlier plan")
+            then = self.decisions.game(staff_id, old["game_id"])
+            # Where it came from, and nothing of its approval or its game's history.
+            out |= {"proposed": old["text"], "source": {"decision": old["id"], "version": old["version"], "game_id": old["game_id"],
+                                                        "opponent": (then or {}).get("opponent"),
+                                                        "starts_at": (then or {}).get("starts_at")}}
         elif game.get("report"):
             out |= game["report"]
         return out
@@ -255,6 +265,10 @@ class Plans:
             if any(r["status"] == "active" and r["id"] != replaces and (r["subject_id"] or r["subject_label"]) == (first or label) and _same(r["text"], text)
                    and bool(r["follow_up"]) == game["past"] for r in here):
                 raise ApiError(409, "already_in_plan", "That instruction is already in the plan")
+            used = {((json.loads(p["basis"]) if p["basis"] else {}).get("source") or {}).get("decision")
+                    for p in self._points([r["id"] for r in here if r["status"] == "active"]).values()}
+            if basis and basis["via"] == "reuse" and basis["source"]["decision"] in used:
+                raise ApiError(409, "already_in_plan", "That instruction was brought over already")
             old = self.decisions._row(staff_id, replaces) if replaces else None
             points = self._points([r["id"] for r in here])
             if old is not None:
@@ -603,6 +617,8 @@ class Plans:
 
         out = {"game": {k: game[k] for k in ("id", "opponent", "starts_at", "home", "venue", "past")},
                "plan_revision": plan["revision"], "plan": [line(n, i) for n, i in enumerate(plan["items"], 1)]}
+        if self.principles is not None:  # what the team has adopted, to tell an exception from a mistake
+            out["team_principles_adopted"] = self.principles(staff_id)
         if plan["follow_up"]:
             out["practice_follow_up_after_the_game"] = [line(n, i) for n, i in enumerate(plan["follow_up"], 1)]
         ref = json.loads(row["scout"]) if row["scout"] else None
@@ -645,6 +661,8 @@ based_on, so the coach sees them. Facts from the scout go in evidence. A point c
 - Use only the scout below (or staff_library_read for its exact versions). Never invent film, a hand, an injury, a \
 coverage or an agreement. If no film was reviewed, box scores say nothing about where or how. If the scout is null, \
 check only that the plan holds together.
+- team_principles_adopted, when there, is how the team plays. An instruction that departs from one is an exception the \
+coaches may want: name the principle and ask if it is meant. It is never a reason to change the plan by itself.
 - Respect what the coaches chose. A suggestion changes one instruction (replaces: its id) or adds one; never put a \
 second demand on a player who already has a job. An instruction waiting for staff review is still in force.
 - Suggested wording is one short instruction in the plan's own language and tone, ready to say to a player.

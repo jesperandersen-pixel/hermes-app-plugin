@@ -46,6 +46,7 @@ from .config import Settings
 from .db import Database, new_id, now_iso
 from .decisions import CARD, CARD_ONLY, Decisions, as_text, is_card, source_card
 from .errors import ApiError, not_found
+from .coaching import Coaching
 from .plan import Plans
 
 log = logging.getLogger("orbit.rooms")
@@ -75,6 +76,9 @@ class RoomService:
         self.decisions = Decisions(db, settings.library_dir if "library" in settings.features else None,
                                    settings.task_timezone)
         self.plans = Plans(db, self.decisions, settings.data_dir)
+        self.coaching = Coaching(db, self.plans)
+        if self.coached:
+            self.plans.principles = lambda staff: self.coaching.for_agent(staff)["team_principles_adopted"]
         db.execute("INSERT OR IGNORE INTO room_revs (id, rev) VALUES (1, 0)")
 
     @property
@@ -88,6 +92,10 @@ class RoomService:
     @property
     def planning(self) -> bool:
         return self.deciding and "gameplan" in self._settings.features
+
+    @property
+    def coached(self) -> bool:
+        return self.planning and "coaching" in self._settings.features
 
     # ---- who may do what
 
@@ -347,6 +355,8 @@ class RoomService:
                "dialog": self.dialog(room, user_id)["active"]}
         if self.planning:  # another number: a gameplan changed, read it again
             out["plan"] = self.plans.tick(room["staff_id"])
+        if self.coached:
+            out["coaching"] = self.coaching.tick(room["staff_id"])
         return out
 
     def plan_room(self, staff_id: str):

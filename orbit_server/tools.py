@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from .coaching import Coaching
 from .db import Database
 from .decisions import CARD_ONLY, SIDES, Decisions
 from .errors import ApiError
@@ -165,7 +166,8 @@ def read_decisions(args: dict, **_) -> str:
     def some(*status):
         return [_for_agent(d) | plan.get(d["id"], {}) for d in found if d["status"] in status][:30]
 
-    return _result({
+    more = Coaching(db, Plans(db, book)).for_agent(room["staff_id"], args.get("game_id")) if _on("coaching") else {}
+    return _result(more | {
         "active_staff_decisions": some("active"),
         "open_proposals_not_decided": some("proposed"),
         "no_longer_active": [x | {"status": d["status"]} for d in found if d["status"] in ("replaced", "withdrawn")

@@ -7,7 +7,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import Response, StreamingResponse
@@ -372,6 +372,8 @@ class Basis(BaseModel):
     via: str = Field(max_length=20)
     proposed: str | None = Field(default=None, max_length=500)
     check: str | None = Field(default=None, max_length=100)
+    # The instruction of an earlier plan it was taken from (via "reuse").
+    source: str | None = Field(default=None, max_length=100)
 
 
 class NewPoint(BaseModel):
@@ -584,6 +586,125 @@ async def library_version(staff_id: str, item: str, version: int, request: Reque
     if found is None:
         raise not_found("Version")
     return found
+
+
+# ---- earlier plans, open questions and team principles (feature "coaching")
+
+def _coaching(request: Request, auth, staff_id: str) -> RoomService:
+    rooms = _planning(request, auth, staff_id)
+    if not rooms.coached:
+        raise not_found()
+    return rooms
+
+
+def _told(rooms: RoomService, staff_id: str, out: dict) -> dict:
+    """Every open phone reads again."""
+    rooms._changed(rooms.plan_room(staff_id)["id"])
+    return out
+
+
+@router.get("/staffs/{staff_id}/games/{game_id}/plan/sources", tags=["coaching"],
+            summary="Earlier games with a plan that can be used again; the same opponent first")
+async def plan_sources(staff_id: str, game_id: str, request: Request, auth: Auth) -> dict:
+    return {"sources": _coaching(request, auth, staff_id).coaching.sources(staff_id, game_id)}
+
+
+@router.get("/staffs/{staff_id}/games/{game_id}/plan/reuse/{source_id}", tags=["coaching"],
+            summary="An earlier plan's points and what does not fit in this game; changes nothing")
+async def plan_reuse(staff_id: str, game_id: str, source_id: str, request: Request, auth: Auth) -> dict:
+    return _coaching(request, auth, staff_id).coaching.reuse(staff_id, game_id, source_id)
+
+
+@router.get("/staffs/{staff_id}/questions", tags=["coaching"], summary="The staff's questions, open ones first")
+async def questions(staff_id: str, request: Request, auth: Auth) -> dict:
+    return {"questions": _coaching(request, auth, staff_id).coaching.questions(staff_id)}
+
+
+class NewQuestion(BaseModel):
+    text: str | None = Field(default=None, max_length=500)
+    game_id: str | None = Field(default=None, max_length=100)
+    # What was said in the staff's room.
+    message_id: str | None = Field(default=None, max_length=100)
+    player_ids: list[str] | None = Field(default=None, max_length=6)
+    idempotency_key: str = Field(min_length=1, max_length=100)
+
+
+@router.post("/staffs/{staff_id}/questions", status_code=201, tags=["coaching"], summary="Write down an open question")
+async def new_question(staff_id: str, body: NewQuestion, request: Request, auth: Auth) -> dict:
+    rooms = _coaching(request, auth, staff_id)
+    return _told(rooms, staff_id, rooms.coaching.ask(
+        rooms.plan_room(staff_id), auth.user_id, key=body.idempotency_key, **body.model_dump(exclude={"idempotency_key"})))
+
+
+class SettleQuestion(BaseModel):
+    version: int = Field(ge=0)
+    reopen: bool = False
+    reason: str | None = Field(default=None, max_length=300)
+    decision_id: str | None = Field(default=None, max_length=100)
+
+
+@router.post("/staffs/{staff_id}/questions/{question_id}/settle", tags=["coaching"],
+             summary="Close a question, with a reason or the decision that answered it, or open it again")
+async def settle_question(staff_id: str, question_id: str, body: SettleQuestion, request: Request, auth: Auth) -> dict:
+    rooms = _coaching(request, auth, staff_id)
+    return _told(rooms, staff_id, rooms.coaching.settle(staff_id, auth.user_id, question_id, **body.model_dump()))
+
+
+@router.get("/staffs/{staff_id}/principles", tags=["coaching"], summary="The team's principles with their versions")
+async def principles(staff_id: str, request: Request, auth: Auth) -> dict:
+    return {"principles": _coaching(request, auth, staff_id).coaching.principles(staff_id)}
+
+
+class DraftPrinciple(BaseModel):
+    text: str = Field(min_length=1, max_length=500)
+    category: str = Field(max_length=20)
+    scope: str | None = Field(default=None, max_length=120)
+    source: str | None = Field(default=None, max_length=400)
+    # A change to this one; `seen` is its newest version number then.
+    principle_id: str | None = Field(default=None, max_length=100)
+    seen: int | None = Field(default=None, ge=1)
+    idempotency_key: str = Field(min_length=1, max_length=100)
+
+
+@router.post("/staffs/{staff_id}/principles", status_code=201, tags=["coaching"],
+             summary="Draft a principle or a change to one; the one that stands keeps standing")
+async def draft_principle(staff_id: str, body: DraftPrinciple, request: Request, auth: Auth) -> dict:
+    rooms = _coaching(request, auth, staff_id)
+    return _told(rooms, staff_id, rooms.coaching.draft(staff_id, auth.user_id, key=body.idempotency_key,
+                                                       **body.model_dump(exclude={"idempotency_key"})))
+
+
+class DecidePrinciple(BaseModel):
+    how: Literal["adopt", "retire", "discard"]
+    number: int = Field(ge=1)  # the version the coach saw
+    idempotency_key: str = Field(min_length=1, max_length=100)
+
+
+@router.post("/staffs/{staff_id}/principles/{principle_id}/decide", tags=["coaching"],
+             summary="Adopt or retire a principle for this team, or take back a draft")
+async def decide_principle(staff_id: str, principle_id: str, body: DecidePrinciple, request: Request, auth: Auth) -> dict:
+    rooms = _coaching(request, auth, staff_id)
+    return _told(rooms, staff_id, rooms.coaching.decide(staff_id, auth.user_id, principle_id, body.how, body.number,
+                                                        body.idempotency_key))
+
+
+@router.get("/staffs/{staff_id}/games/{game_id}/principle-reviews", tags=["coaching"],
+            summary="Principles that changed after this coming game's plan was written")
+async def principle_reviews(staff_id: str, game_id: str, request: Request, auth: Auth) -> dict:
+    return {"reviews": _coaching(request, auth, staff_id).coaching.reviews(staff_id, game_id)}
+
+
+class SeenPrinciple(BaseModel):
+    principle_id: str = Field(min_length=1, max_length=100)
+    number: int = Field(ge=1)
+
+
+@router.post("/staffs/{staff_id}/games/{game_id}/principle-reviews", tags=["coaching"],
+             summary="I looked at the plan after this change; the plan stays")
+async def principle_reviewed(staff_id: str, game_id: str, body: SeenPrinciple, request: Request, auth: Auth) -> dict:
+    rooms = _coaching(request, auth, staff_id)
+    return _told(rooms, staff_id, {"reviews": rooms.coaching.reviewed(staff_id, auth.user_id, game_id, body.principle_id,
+                                                                      body.number)})
 
 
 class Decision(BaseModel):

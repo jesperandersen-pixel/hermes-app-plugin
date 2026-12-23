@@ -459,6 +459,78 @@ CREATE TABLE IF NOT EXISTS staff_plan_checks (
     UNIQUE (staff_id, user_id, idempotency_key)
 );
 
+-- The staff's open questions and its principles (coaching.py). `ref` is what
+-- a question came from, so the same source is one question.
+CREATE TABLE IF NOT EXISTS staff_questions (
+    id              TEXT PRIMARY KEY,
+    staff_id        TEXT NOT NULL REFERENCES staffs(id),
+    game_id         TEXT,
+    text            TEXT NOT NULL,
+    origin          TEXT NOT NULL CHECK (origin IN ('coach', 'message', 'scout')),
+    ref             TEXT,
+    message_id      TEXT,
+    refs            TEXT NOT NULL,
+    players         TEXT NOT NULL,
+    said_by         TEXT REFERENCES users(id),
+    status          TEXT NOT NULL CHECK (status IN ('open', 'resolved')),
+    version         INTEGER NOT NULL,
+    created_by      TEXT REFERENCES users(id),
+    created_at      TEXT NOT NULL,
+    idempotency_key TEXT,
+    UNIQUE (staff_id, ref),
+    UNIQUE (staff_id, created_by, idempotency_key)
+);
+CREATE TABLE IF NOT EXISTS staff_question_events (
+    staff_id    TEXT NOT NULL REFERENCES staffs(id),
+    question_id TEXT NOT NULL REFERENCES staff_questions(id),
+    kind        TEXT NOT NULL CHECK (kind IN ('resolved', 'reopened')),
+    user_id     TEXT NOT NULL REFERENCES users(id),
+    reason      TEXT,
+    decision_id TEXT REFERENCES staff_decisions(id),
+    created_at  TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS staff_principles (
+    id         TEXT PRIMARY KEY,
+    staff_id   TEXT NOT NULL REFERENCES staffs(id),
+    seed       TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE (staff_id, seed)
+);
+-- A version is never rewritten. The one without a closed_at that is not a
+-- draft is the one that stands.
+CREATE TABLE IF NOT EXISTS staff_principle_versions (
+    principle_id    TEXT NOT NULL REFERENCES staff_principles(id),
+    staff_id        TEXT NOT NULL REFERENCES staffs(id),
+    number          INTEGER NOT NULL,
+    status          TEXT NOT NULL CHECK (status IN ('draft', 'earlier', 'active', 'retired')),
+    text            TEXT NOT NULL,
+    category        TEXT NOT NULL,
+    scope           TEXT,
+    source          TEXT,
+    based_on        INTEGER,
+    created_by      TEXT REFERENCES users(id),
+    created_at      TEXT NOT NULL,
+    decided_by      TEXT REFERENCES users(id),
+    decided_at      TEXT,
+    closed_by       TEXT REFERENCES users(id),
+    closed_at       TEXT,
+    idempotency_key TEXT,
+    PRIMARY KEY (principle_id, number),
+    UNIQUE (staff_id, created_by, idempotency_key),
+    -- Only a person adopts or retires.
+    CHECK (status NOT IN ('active', 'retired') OR decided_by IS NOT NULL OR created_by IS NOT NULL)
+);
+-- A coach looked at a coming plan after a principle changed.
+CREATE TABLE IF NOT EXISTS staff_principle_reviews (
+    staff_id     TEXT NOT NULL REFERENCES staffs(id),
+    principle_id TEXT NOT NULL REFERENCES staff_principles(id),
+    number       INTEGER NOT NULL,
+    game_id      TEXT NOT NULL,
+    user_id      TEXT NOT NULL REFERENCES users(id),
+    created_at   TEXT NOT NULL,
+    PRIMARY KEY (principle_id, number, game_id)
+);
+
 -- A person's own favorites and watchlists in one staff (find.py). Taken out
 -- ones stay with a time, so an undo puts them back where they were.
 CREATE TABLE IF NOT EXISTS staff_favorites (
