@@ -64,6 +64,8 @@ def create_app(
     vpn.sync()
     rooms = RoomService(db, registry, settings)
     inbox.rooms = rooms
+    rooms.alerts.push = push
+    push.allowed = rooms.alerts.allowed
     rooms.plans.recover()
     plan_checks = PlanChecks(rooms.plans, rooms._agent, settings.agent_timeout_seconds)
     season_runner = SeasonRunner(rooms.decisions.season, registry, settings.rooms_agent or settings.default_agent)
@@ -88,6 +90,8 @@ def create_app(
         watching = asyncio.create_task(watch_tasks()) if settings.task_watch_seconds > 0 else None
         listening = asyncio.create_task(inbox.run())
         rooms.resume()
+        if rooms.alerting:
+            rooms.alerts.resume()
         if "season" in settings.features:
             season_runner.resume()
         yield
@@ -99,6 +103,7 @@ def create_app(
         await chat_service.shutdown()
         await season_runner.shutdown()
         await plan_checks.shutdown()
+        await rooms.alerts.shutdown()
         await rooms.shutdown()
         await registry.aclose()
         db.close()

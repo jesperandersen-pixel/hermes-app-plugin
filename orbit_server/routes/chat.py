@@ -428,6 +428,10 @@ def _own_attachment(db: Database, attachment_id: str, user_id: str):
     row = db.one("SELECT * FROM attachments WHERE id = ? AND user_id = ?", (attachment_id, user_id))
     if row is None:
         raise not_found("Attachment")
+    room = db.scalar("SELECT room_id FROM room_media WHERE attachment_id = ?", (attachment_id,))
+    if room and db.one("SELECT 1 FROM rooms r JOIN staff_members m ON m.staff_id = r.staff_id AND m.user_id = ?"
+                       " AND m.removed_at IS NULL WHERE r.id = ?", (user_id, room)) is None:
+        raise not_found("Attachment")  # sent in a staff the person has left
     return row
 
 

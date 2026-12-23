@@ -224,6 +224,17 @@ CREATE TABLE IF NOT EXISTS room_messages (
 );
 CREATE INDEX IF NOT EXISTS room_messages_room ON room_messages(room_id, rev);
 
+-- Voice notes and pictures in a person's own conversation with the agent.
+-- `heard` is what Hermes made of a voice note.
+CREATE TABLE IF NOT EXISTS room_media (
+    attachment_id TEXT PRIMARY KEY REFERENCES attachments(id),
+    message_id    TEXT NOT NULL REFERENCES room_messages(id),
+    room_id       TEXT NOT NULL REFERENCES rooms(id),
+    place         INTEGER NOT NULL,
+    heard         TEXT
+);
+CREATE INDEX IF NOT EXISTS room_media_message ON room_media(message_id, place);
+
 -- What a coach told the staff's agent about a player, a team or a match,
 -- saved by the agent with the coach taken from the conversation (never from
 -- the text). Never changed: a correction is a new note.
@@ -392,6 +403,25 @@ CREATE TABLE IF NOT EXISTS staff_notify (
     enabled    INTEGER NOT NULL,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (staff_id, user_id)
+);
+-- The same for changes to the staff's decisions (alerts.py), asked for on
+-- its own, and what has happened to tell about.
+CREATE TABLE IF NOT EXISTS staff_alerts_on (
+    staff_id   TEXT NOT NULL REFERENCES staffs(id),
+    user_id    TEXT NOT NULL REFERENCES users(id),
+    enabled    INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (staff_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS staff_alerts (
+    decision_id TEXT NOT NULL REFERENCES staff_decisions(id),
+    status      TEXT NOT NULL CHECK (status IN ('active', 'withdrawn')),
+    staff_id    TEXT NOT NULL REFERENCES staffs(id),
+    game_id     TEXT NOT NULL,
+    actor_id    TEXT NOT NULL REFERENCES users(id),
+    created_at  TEXT NOT NULL,
+    done_at     TEXT,
+    PRIMARY KEY (decision_id, status)
 );
 CREATE TABLE IF NOT EXISTS staff_told (
     staff_id   TEXT NOT NULL REFERENCES staffs(id),

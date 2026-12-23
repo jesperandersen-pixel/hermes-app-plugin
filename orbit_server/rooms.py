@@ -41,7 +41,8 @@ import re
 from datetime import UTC, datetime
 from typing import AsyncIterator
 
-from .agents import AgentError, AgentRequest, AgentRegistry, TextDelta, TextReplace, ToolProgress
+from .agents import AgentAttachment, AgentError, AgentRequest, AgentRegistry, Heard, TextDelta, TextReplace, ToolProgress
+from .alerts import Alerts
 from .config import Settings
 from .db import Database, new_id, now_iso
 from .decisions import CARD, CARD_ONLY, Decisions, as_text, is_card, source_card
@@ -77,6 +78,7 @@ class RoomService:
                                    settings.task_timezone)
         self.plans = Plans(db, self.decisions, settings.data_dir)
         self.coaching = Coaching(db, self.plans)
+        self.alerts = Alerts(db, self.decisions)
         if self.coached:
             self.plans.principles = lambda staff: self.coaching.for_agent(staff)["team_principles_adopted"]
         db.execute("INSERT OR IGNORE INTO room_revs (id, rev) VALUES (1, 0)")
@@ -96,6 +98,14 @@ class RoomService:
     @property
     def coached(self) -> bool:
         return self.planning and "coaching" in self._settings.features
+
+    @property
+    def alerting(self) -> bool:
+        return self.deciding and "alerts" in self._settings.features
+
+    @property
+    def hearing(self) -> bool:
+        return self.enabled and "media" in self._settings.features
 
     # ---- who may do what
 
@@ -218,7 +228,41 @@ class RoomService:
         """The messages, each with the decisions whose card it is, as they
         are now."""
         cards = self.decisions.on_messages([r["id"] for r in rows]) if self.deciding else {}
-        return [as_dict(r) | {"decisions": cards.get(r["id"], [])} for r in rows]
+        media = self._media([r["id"] for r in rows]) if self.hearing else {}
+        return [as_dict(r) | {"decisions": cards.get(r["id"], [])} | ({"media": media[r["id"]]} if r["id"] in media else {})
+                for r in rows]
+
+    def _media(self, message_ids: list[str]) -> dict[str, list[dict]]:
+        found: dict[str, list[dict]] = {}
+        for r in self._db.all("SELECT x.message_id, x.heard, a.id, a.media_type, a.size_bytes FROM room_media x"
+                              " JOIN attachments a ON a.id = x.attachment_id WHERE x.message_id IN"
+                              f" ({','.join('?' * len(message_ids))}) ORDER BY x.place", tuple(message_ids)):
+            found.setdefault(r["message_id"], []).append({
+                "id": r["id"], "kind": r["media_type"].split("/")[0], "media_type": r["media_type"],
+                "size_bytes": r["size_bytes"], "heard": r["heard"]})
+        return found
+
+    def _take_media(self, user_id: str, room, ids: list[str]) -> list:
+        """The uploads a message carries: the person's own, not sent before,
+        and only to the agent in their own conversation."""
+        if not self.hearing or room["member_id"] is None:
+            raise ApiError(422, "direct_room_only", "Voice notes and photos go to the agent in your own conversation")
+        if len(ids) > self._settings.max_attachments_per_message or len(set(ids)) != len(ids):
+            raise ApiError(422, "too_many_attachments",
+                           f"At most {self._settings.max_attachments_per_message} attachments per message")
+        rows = []
+        for attachment_id in ids:
+            row = self._db.one("SELECT * FROM attachments WHERE id = ? AND user_id = ?", (attachment_id, user_id))
+            if row is None:
+                raise not_found("Attachment")
+            if row["message_id"] or self._db.one("SELECT 1 FROM room_media WHERE attachment_id = ?", (attachment_id,)):
+                raise ApiError(409, "attachment_already_used", "An attachment can be sent only once")
+            if row["media_type"].split("/")[0] not in ("image", "audio"):
+                raise ApiError(415, "attachment_type_not_allowed", "Only voice notes and photos")
+            rows.append(row)
+        if sum(r["media_type"].startswith("audio/") for r in rows) > 1:
+            raise ApiError(422, "too_many_attachments", "One voice note at a time")
+        return rows
 
     def by_key(self, user_id: str, room_id: str, key: str) -> dict | None:
         found = self._db.scalar(
@@ -246,13 +290,13 @@ class RoomService:
     def post(self, user_id: str, room_id: str, text: str, idempotency_key: str, *,
              to_agent: bool = False, shared: dict | None = None, plain: bool = False,
              decision_id: str | None = None, reply_to: str | None = None,
-             audience: list[str] | None = None) -> tuple[dict, bool]:
+             audience: list[str] | None = None, attachments: list[str] | None = None) -> tuple[dict, bool]:
         """Saves a person's message. Returns (message, new): the same key
         from the same person gives the message it already made, so a phone
         that sends again after a lost answer makes one message."""
         room = self.room_for(user_id, room_id)
         text = text.strip()
-        if not text:
+        if not text and not attachments:
             raise ApiError(422, "validation_error", "A message needs text")
         if len(text) > MAX_TEXT:
             raise ApiError(413, "message_too_long", f"A message can be at most {MAX_TEXT} characters")
@@ -271,6 +315,7 @@ class RoomService:
             raise ApiError(422, "unknown_reference", "That message is not in this room")
         if shared and shared.get("kind") in ("context", "share"):
             shared = self._context(room["staff_id"], shared, user_id, text)
+        media = self._take_media(user_id, room, attachments) if attachments else []
         # `plain`: a line the app writes itself, never a turn for the agent.
         # In a direct room every message is to the agent.
         if plain:
@@ -297,6 +342,9 @@ class RoomService:
                  json.dumps(shared, ensure_ascii=False) if shared else None, decision_id, key,
                  answered["id"] if answered else None, now),
             )
+            for place, row in enumerate(media):
+                self._db.execute("INSERT INTO room_media (attachment_id, message_id, room_id, place) VALUES (?, ?, ?, ?)",
+                                 (row["id"], message_id, room_id, place))
             if self.deciding and not plain and room["member_id"] is None:
                 self._note_dialog(room, user_id, to_agent, now)
             self._db.execute("UPDATE rooms SET updated_at = ? WHERE id = ?", (now, room_id))
@@ -656,10 +704,12 @@ class RoomService:
         text, about = trigger["content"], self._about(trigger)
         if about:
             text = about + "\n\n" + text
+        media = self._files(trigger_id)
         request = AgentRequest(
             user_id=sender["id"], conversation_id=room_id, chat_id=chat_id(room_id), text=text,
             chat_type="dm" if direct else "group", sender_id=sender["id"], sender_name=sender["name"],
             channel_context=None if direct else self.context_for(room_id, trigger),
+            attachments=media, voice=any(a.media_type.startswith("audio/") for a in media),
         )
         self._db.execute("UPDATE rooms SET seen_rev = MAX(COALESCE(seen_rev, 0), ?) WHERE id = ?",
                          (trigger["rev"], room_id))
@@ -679,7 +729,11 @@ class RoomService:
                     elif isinstance(event, TextReplace):
                         parts[:] = [event.text]
                         self._publish(room_id, ("delta", {"message_id": reply_id, "replace": event.text}))
+                    elif isinstance(event, Heard):
+                        self._heard(room_id, trigger_id, event.text)
                     elif isinstance(event, ToolProgress):
+                        if request.voice and event.label.startswith("🎙"):
+                            continue  # the words above, shown on the note itself
                         if "".join(parts).strip():
                             note = "".join(parts)
                         parts.clear()
@@ -703,6 +757,20 @@ class RoomService:
                                  (now_iso(), room_id, sender["id"]))
             self._attach(room_id, reply_id)
             self._changed(room_id)
+
+    def _files(self, message_id: str) -> list[AgentAttachment]:
+        return [AgentAttachment(
+            filename=r["filename"], media_type=r["media_type"], stored_name=r["stored_name"], attachment_id=r["id"],
+            path=self._settings.attachments_dir / r["user_id"] / r["stored_name"],
+        ) for r in self._db.all("SELECT a.* FROM room_media x JOIN attachments a ON a.id = x.attachment_id"
+                                " WHERE x.message_id = ? ORDER BY x.place", (message_id,))]
+
+    def _heard(self, room_id: str, message_id: str, words: str) -> None:
+        """What Hermes heard in the voice note, for the person to check."""
+        self._db.execute("UPDATE room_media SET heard = ? WHERE message_id = ? AND attachment_id IN"
+                         " (SELECT id FROM attachments WHERE media_type LIKE 'audio/%')", (words, message_id))
+        self._db.execute("UPDATE room_messages SET rev = ? WHERE id = ?", (self._next_rev(), message_id))
+        self._changed(room_id)
 
     def _agent(self):
         name = self._settings.rooms_agent or self._settings.default_agent

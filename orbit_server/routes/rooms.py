@@ -109,7 +109,7 @@ async def room_messages(
 
 
 class RoomPost(BaseModel):
-    text: str = Field(min_length=1, max_length=20_000)
+    text: str = Field(default="", max_length=20_000)
     idempotency_key: str = Field(min_length=1, max_length=100)
     to_agent: bool = False
     shared: dict[str, Any] | None = None
@@ -117,6 +117,8 @@ class RoomPost(BaseModel):
     reply_to: str | None = Field(default=None, max_length=100)
     # Who the person saw would get it: refused when the staff has changed.
     audience: list[str] | None = Field(default=None, max_length=100)
+    # A voice note or photos from POST /attachments, in a direct room only.
+    attachments: list[str] | None = Field(default=None, max_length=20)
 
 
 @router.post("/rooms/{room_id}/messages", summary="Say something in the room")
@@ -125,7 +127,7 @@ async def post_message(room_id: str, body: RoomPost, request: Request, auth: Aut
 
     message, new = _rooms(request).post(
         auth.user_id, room_id, body.text, body.idempotency_key, to_agent=body.to_agent, shared=body.shared,
-        reply_to=body.reply_to, audience=body.audience
+        reply_to=body.reply_to, audience=body.audience, attachments=body.attachments
     )
     return JSONResponse(message, status_code=201 if new else 200)
 
@@ -225,7 +227,10 @@ class RecordCall(Call):
              summary="Record a decision myself, without a proposal")
 async def record_decision(room_id: str, body: RecordCall, request: Request, auth: Auth) -> dict:
     call = body.model_dump(exclude={"idempotency_key"})
-    return _deciding(request).record_decision(auth.user_id, room_id, body.idempotency_key, **call)
+    rooms = _deciding(request)
+    d = rooms.record_decision(auth.user_id, room_id, body.idempotency_key, **call)
+    _tell(rooms, d, auth.user_id)
+    return d
 
 
 class ConfirmCall(BaseModel):
@@ -239,9 +244,16 @@ class SeenVersion(BaseModel):
     version: int = Field(ge=1)
 
 
-def _acted(request: Request, decision: dict) -> dict:
-    request.app.state.rooms.show(decision)
+def _acted(request: Request, decision: dict, user_id: str) -> dict:
+    rooms = request.app.state.rooms
+    rooms.show(decision)
+    _tell(rooms, decision, user_id)
     return decision
+
+
+def _tell(rooms: RoomService, decision: dict, user_id: str) -> None:
+    if rooms.alerting:
+        rooms.alerts.acted(decision, user_id)
 
 
 @router.post("/staffs/{staff_id}/decisions/{decision_id}/confirm", tags=["decisions"],
@@ -250,20 +262,20 @@ async def confirm(staff_id: str, decision_id: str, body: ConfirmCall, request: R
     book = _deciding(request).decisions
     edit = body.edit.model_dump() if body.edit else None
     return _acted(request, book.confirm(_staff_of(request, auth, staff_id), decision_id, auth.user_id, body.version,
-                                        edit, body.replaces_version))
+                                        edit, body.replaces_version), auth.user_id)
 
 
 @router.post("/staffs/{staff_id}/decisions/{decision_id}/dismiss", tags=["decisions"], summary="Dismiss a proposal")
 async def dismiss(staff_id: str, decision_id: str, body: SeenVersion, request: Request, auth: Auth) -> dict:
     book = _deciding(request).decisions
-    return _acted(request, book.close(_staff_of(request, auth, staff_id), decision_id, auth.user_id, body.version, "dismissed"))
+    return _acted(request, book.close(_staff_of(request, auth, staff_id), decision_id, auth.user_id, body.version, "dismissed"), auth.user_id)
 
 
 @router.post("/staffs/{staff_id}/decisions/{decision_id}/withdraw", tags=["decisions"],
              summary="Withdraw a decision; it stays in the history")
 async def withdraw(staff_id: str, decision_id: str, body: SeenVersion, request: Request, auth: Auth) -> dict:
     book = _deciding(request).decisions
-    return _acted(request, book.close(_staff_of(request, auth, staff_id), decision_id, auth.user_id, body.version, "withdrawn"))
+    return _acted(request, book.close(_staff_of(request, auth, staff_id), decision_id, auth.user_id, body.version, "withdrawn"), auth.user_id)
 
 
 @router.post("/staffs/{staff_id}/decisions/{decision_id}/keep", tags=["decisions"],
@@ -271,7 +283,7 @@ async def withdraw(staff_id: str, decision_id: str, body: SeenVersion, request: 
 async def keep(staff_id: str, decision_id: str, body: SeenVersion, request: Request, auth: Auth) -> dict:
     book = _deciding(request).decisions
     return _acted(request, book.keep(_staff_of(request, auth, staff_id), decision_id, body.version,
-                                     auth.user_id))
+                                     auth.user_id), auth.user_id)
 
 
 # ---- the season (feature "season")
@@ -301,6 +313,23 @@ class Notify(BaseModel):
 async def notify(staff_id: str, body: Notify, request: Request, auth: Auth) -> dict:
     book = _season(request)
     return {"notify": book.set_notify(_staff_of(request, auth, staff_id), auth.user_id, body.enabled)}
+
+
+def _alerting(request: Request) -> RoomService:
+    rooms = _deciding(request)
+    if not rooms.alerting:
+        raise not_found()
+    return rooms
+
+
+@router.get("/staffs/{staff_id}/alerts", tags=["alerts"], summary="Whether I am told when the gameplan changes")
+async def alerts(staff_id: str, request: Request, auth: Auth) -> dict:
+    return {"alerts": _alerting(request).alerts.wanted(_staff_of(request, auth, staff_id), auth.user_id)}
+
+
+@router.put("/staffs/{staff_id}/alerts", tags=["alerts"], summary="Be told, or not, when others change the gameplan")
+async def set_alerts(staff_id: str, body: Notify, request: Request, auth: Auth) -> dict:
+    return {"alerts": _alerting(request).alerts.want(_staff_of(request, auth, staff_id), auth.user_id, body.enabled)}
 
 
 @router.post("/staffs/{staff_id}/notify/test", status_code=202, tags=["season"],
@@ -355,10 +384,11 @@ def _planning(request: Request, auth, staff_id: str) -> RoomService:
     return rooms
 
 
-def _planned(rooms: RoomService, staff_id: str, game_id: str, decision: dict) -> dict:
+def _planned(rooms: RoomService, staff_id: str, game_id: str, decision: dict, user_id: str) -> dict:
     """The decision that was made or changed, and the plan it left."""
     plan = rooms.plans.read(staff_id, game_id)
     rooms.planned(decision)
+    _tell(rooms, decision, user_id)
     return {"decision": decision, "plan": plan}
 
 
@@ -394,7 +424,7 @@ async def plan_add(staff_id: str, game_id: str, body: NewPoint, request: Request
     rooms = _planning(request, auth, staff_id)
     d = rooms.plans.add(rooms.plan_room(staff_id), auth.user_id, game_id, key=body.idempotency_key,
                         **body.model_dump(exclude={"idempotency_key"}))
-    return _planned(rooms, staff_id, game_id, d)
+    return _planned(rooms, staff_id, game_id, d, auth.user_id)
 
 
 class PlanOrder(BaseModel):
@@ -431,7 +461,7 @@ async def plan_change(staff_id: str, game_id: str, decision_id: str, body: Chang
     rooms = _planning(request, auth, staff_id)
     d = rooms.plans.change(rooms.plan_room(staff_id), auth.user_id, game_id, decision_id, key=body.idempotency_key,
                            **body.model_dump(exclude={"idempotency_key"}))
-    return _planned(rooms, staff_id, game_id, d)
+    return _planned(rooms, staff_id, game_id, d, auth.user_id)
 
 
 @router.post("/staffs/{staff_id}/games/{game_id}/plan/{decision_id}/remove", tags=["gameplan"],
@@ -439,7 +469,7 @@ async def plan_change(staff_id: str, game_id: str, decision_id: str, body: Chang
 async def plan_remove(staff_id: str, game_id: str, decision_id: str, body: SeenVersion, request: Request, auth: Auth) -> dict:
     rooms = _planning(request, auth, staff_id)
     d = rooms.plans.remove(staff_id, auth.user_id, game_id, decision_id, body.version)
-    return _planned(rooms, staff_id, game_id, d)
+    return _planned(rooms, staff_id, game_id, d, auth.user_id)
 
 
 class RestorePoint(BaseModel):
@@ -454,7 +484,7 @@ async def plan_restore(staff_id: str, game_id: str, decision_id: str, body: Rest
     rooms = _planning(request, auth, staff_id)
     d = rooms.plans.restore(rooms.plan_room(staff_id), auth.user_id, game_id, decision_id, key=body.idempotency_key,
                             instead_of=body.instead_of, instead_version=body.instead_version)
-    return _planned(rooms, staff_id, game_id, d)
+    return _planned(rooms, staff_id, game_id, d, auth.user_id)
 
 
 class NewEdition(BaseModel):

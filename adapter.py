@@ -228,7 +228,8 @@ class AppAdapter(BasePlatformAdapter):
         if media_types:
             if all(t.startswith("image/") for t in media_types):
                 kind = MessageType.PHOTO
-            elif bool(body.get("voice")) and all(t.startswith("audio/") for t in media_types):
+            elif bool(body.get("voice")) and any(t.startswith("audio/") for t in media_types) \
+                    and all(t.startswith(("audio/", "image/")) for t in media_types):
                 kind = MessageType.VOICE  # a voice message: Hermes transcribes it, as on Telegram
             else:
                 kind = MessageType.DOCUMENT

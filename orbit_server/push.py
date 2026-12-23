@@ -58,6 +58,7 @@ class PushQueue:
     def __init__(self, db: Database, provider: PushProvider):
         self._db = db
         self._provider = provider
+        self.allowed = None  # asked before a notification goes out (alerts.py)
 
     def enqueue(self, user_id: str, kind: str, title: str, body: str, payload: dict | None = None) -> str:
         notification_id = new_id()
@@ -78,6 +79,9 @@ class PushQueue:
                 " AND (busy_until IS NULL OR busy_until < ?)", (now_iso(60), row["id"], now_iso())).rowcount
             if not taken:
                 continue  # another process is sending it
+            if self.allowed is not None and not self.allowed(row):
+                self._db.execute("UPDATE push_queue SET status = 'failed', last_error = 'no_access' WHERE id = ?", (row["id"],))
+                continue
             phones = self._db.all("SELECT push_token, push_topic FROM devices WHERE user_id = ? AND revoked_at IS NULL"
                                   " AND push_token IS NOT NULL", (row["user_id"],))
             notification = Notification(
