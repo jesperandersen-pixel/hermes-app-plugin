@@ -597,6 +597,43 @@ CREATE TABLE IF NOT EXISTS room_revs (
     id  INTEGER PRIMARY KEY CHECK (id = 1),
     rev INTEGER NOT NULL
 );
+
+-- The "intelligence" feature: how far a person has looked, who wants to be
+-- told, and what waits to be sent. One row per person, game, event and
+-- revision, so nothing is sent twice.
+CREATE TABLE IF NOT EXISTS staff_intel_seen (
+    staff_id   TEXT NOT NULL REFERENCES staffs(id),
+    user_id    TEXT NOT NULL REFERENCES users(id),
+    game_id    TEXT NOT NULL DEFAULT '',  -- '' is the whole league
+    claims     INTEGER NOT NULL,
+    signals    INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (staff_id, user_id, game_id)
+);
+
+CREATE TABLE IF NOT EXISTS staff_intel_on (
+    staff_id   TEXT NOT NULL REFERENCES staffs(id),
+    user_id    TEXT NOT NULL REFERENCES users(id),
+    enabled    INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (staff_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS staff_intel_out (
+    staff_id   TEXT NOT NULL REFERENCES staffs(id),
+    user_id    TEXT NOT NULL REFERENCES users(id),
+    game_id    TEXT NOT NULL,
+    event_id   TEXT NOT NULL,
+    revision   INTEGER NOT NULL,
+    change_id  TEXT NOT NULL REFERENCES staff_changes(id),
+    correction INTEGER NOT NULL DEFAULT 0,
+    state      TEXT NOT NULL CHECK (state IN ('queued', 'sent', 'cancelled')),
+    reason     TEXT,
+    send_after TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    done_at    TEXT,
+    PRIMARY KEY (staff_id, user_id, game_id, event_id, revision)
+);
 """
 
 SCHEMA_VERSION = 1

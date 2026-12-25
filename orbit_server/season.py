@@ -22,7 +22,7 @@ import json
 from .db import Database, new_id, now_iso
 
 STATUSES = ("scheduled", "postponed", "cancelled", "live", "final", "unknown")
-KINDS = ("new_game", "stat_correction", "fixture", "assessment")
+KINDS = ("new_game", "stat_correction", "fixture", "assessment", "intelligence")
 FIXTURE_FIELDS = ("starts_at", "venue", "status")
 # What a phone is told. Neutral on purpose: no player, no tactics.
 PUSH = {
@@ -62,10 +62,13 @@ class Season:
                 for r in self._db.all("SELECT s.*, u.name FROM staff_scouts s LEFT JOIN users u ON u.id = s.requested_by"
                                       " WHERE s.staff_id = ?", (staff_id,))}
 
-    def changes(self, staff_id: str, game_id: str | None = None) -> list[dict]:
-        """Newest first, each with the reviews it asked for."""
+    def changes(self, staff_id: str, game_id: str | None = None, every: bool = False) -> list[dict]:
+        """Newest first, each with the reviews it asked for. Those of the
+        intelligence feature have no scout version, which an older app would
+        not know how to show: they come with `every`."""
         rows = self._db.all("SELECT * FROM staff_changes WHERE staff_id = ? AND (? IS NULL OR game_id = ?)"
-                            " ORDER BY created_at DESC, rowid DESC", (staff_id, game_id, game_id))
+                            " AND (? OR kind != 'intelligence') ORDER BY created_at DESC, rowid DESC",
+                            (staff_id, game_id, game_id, int(every)))
         reviews: dict[str, list[dict]] = {}
         for r in self._db.all("SELECT r.*, u.name FROM staff_reviews r LEFT JOIN users u ON u.id = r.closed_by"
                               " WHERE r.staff_id = ? ORDER BY r.created_at, r.rowid", (staff_id,)):
@@ -238,19 +241,23 @@ class Season:
                                       report=report, from_version=from_version, to_version=to_version)
             if change is None:
                 return None
-            for r in reviews:
-                d = self._db.one("SELECT * FROM staff_decisions WHERE id = ? AND staff_id = ? AND status = 'active'",
-                                 (r["decision_id"], staff_id))
-                if d is None:
-                    continue  # withdrawn or replaced since it was read
-                self._close(d["id"], "superseded", None)
-                self._db.execute(
-                    "INSERT INTO staff_reviews (id, staff_id, change_id, decision_id, question, reason, data, status, created_at)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?)",
-                    (new_id(), staff_id, change["id"], d["id"], r["question"], r["reason"],
-                     json.dumps(r["data"], ensure_ascii=False) if r.get("data") else None, now_iso()))
-                self._db.execute("UPDATE staff_decisions SET version = version + 1 WHERE id = ?", (d["id"],))
+            self.ask_again(staff_id, change["id"], reviews)
         return next(c for c in self.changes(staff_id, game_id) if c["id"] == change["id"])
+
+    def ask_again(self, staff_id: str, change_id: str, reviews: list[dict]) -> None:
+        """Opens the reviews of one change, inside the caller's transaction."""
+        for r in reviews:
+            d = self._db.one("SELECT * FROM staff_decisions WHERE id = ? AND staff_id = ? AND status = 'active'",
+                             (r["decision_id"], staff_id))
+            if d is None:
+                continue  # withdrawn or replaced since it was read
+            self._close(d["id"], "superseded", None)
+            self._db.execute(
+                "INSERT INTO staff_reviews (id, staff_id, change_id, decision_id, question, reason, data, status, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?)",
+                (new_id(), staff_id, change_id, d["id"], r["question"], r["reason"],
+                 json.dumps(r["data"], ensure_ascii=False) if r.get("data") else None, now_iso()))
+            self._db.execute("UPDATE staff_decisions SET version = version + 1 WHERE id = ?", (d["id"],))
 
     def _add_change(self, staff_id: str, game_id: str, kind: str, key: str, data: dict, *, report: str | None = None,
                     from_version: int | None = None, to_version: int | None = None) -> dict | None:

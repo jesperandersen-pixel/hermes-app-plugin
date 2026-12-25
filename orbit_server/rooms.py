@@ -58,6 +58,8 @@ from .config import Settings
 from .db import Database, new_id, now_iso
 from .decisions import CARD, CARD_ONLY, Decisions, as_text, is_card, source_card
 from .errors import ApiError, not_found
+from .find import Find
+from .intelligence import Intelligence
 from .coaching import Coaching
 from .pdftext import words as pdf_words
 from .plan import Plans
@@ -105,6 +107,8 @@ class RoomService:
         self.plans = Plans(db, self.decisions, settings.data_dir)
         self.coaching = Coaching(db, self.plans)
         self.alerts = Alerts(db, self.decisions)
+        self.intelligence = Intelligence(db, self.decisions, None, settings.intelligence_provider, settings.task_timezone)
+        self.intelligence._find = Find(db, self.decisions, self.intelligence if self.knowing else None)
         if self.coached:
             self.plans.principles = lambda staff: self.coaching.for_agent(staff)["team_principles_adopted"]
         db.execute("INSERT OR IGNORE INTO room_revs (id, rev) VALUES (1, 0)")
@@ -124,6 +128,10 @@ class RoomService:
     @property
     def coached(self) -> bool:
         return self.planning and "coaching" in self._settings.features
+
+    @property
+    def knowing(self) -> bool:
+        return self.enabled and {"library", "decisions", "season", "find", "intelligence"} <= set(self._settings.features)
 
     @property
     def alerting(self) -> bool:
@@ -614,6 +622,8 @@ class RoomService:
         from .library import Library, LibraryError
 
         kind, refs = shared.get("kind"), shared.get("refs")
+        if shared.get("event") is not None:
+            return self._about_event(staff_id, shared, user_id, text)
         if kind == "share" and not refs:
             return {"kind": kind, "refs": [], "match_id": None} | self._author(shared, user_id, text)
         if not isinstance(refs, list) or not 1 <= len(refs) <= 8:
@@ -643,6 +653,22 @@ class RoomService:
             if view:
                 context["view"] = view
         return context
+
+    def _about_event(self, staff_id: str, shared: dict, user_id: str | None, text: str) -> dict:
+        """One update of the intelligence feature: the revision the coach
+        saw, and the one there is now, looked up when it is sent."""
+        event, match = shared["event"], shared.get("match_id")
+        if not self.knowing or not isinstance(event, dict) or not isinstance(event.get("revision"), int):
+            raise ApiError(422, "validation_error", "An event has an id and the revision that was read")
+        try:
+            now = self.intelligence.event(staff_id, user_id, str(event.get("id"))[:100], str(match)[:100] if match else None)
+        except ApiError as exc:
+            if exc.status == 404:
+                raise ApiError(422, "unknown_reference", "That update is not there any more") from None
+            raise
+        out = {"kind": shared["kind"], "refs": [], "match_id": str(match)[:100] if match else None,
+               "event": {"id": now["id"], "revision": now["revision"], "read": event["revision"], "title": now["headline"]}}
+        return out | (self._author(shared, user_id, text) if shared["kind"] == "share" else {})
 
     def _author(self, shared: dict, user_id: str | None, text: str) -> dict:
         """Whose words an excerpt from a direct conversation is: the agent's
@@ -758,7 +784,7 @@ class RoomService:
         lines = []
         for r in rows:
             shared = json.loads(r["shared"]) if r["shared"] else {}
-            about = context_line(shared) + " " if shared.get("refs") else ""
+            about = context_line(shared) + " " if shared.get("refs") or shared.get("event") else ""
             lines.append(f"[{_safe_name(r['name'])}] {about}{r['content']}")
         return "[Recent channel messages]\n" + "\n".join(lines)
 
@@ -991,6 +1017,11 @@ def as_dict(row) -> dict:
 def context_line(shared: dict) -> str:
     """The context the coach asked from, for the agent: exact versions to
     read with staff_library_read (item and version), not the newest."""
+    if shared.get("event"):
+        e, match = shared["event"], f"; match {shared['match_id']}" if shared.get("match_id") else ""
+        newer = f" The coach read revision {e['read']}, and it has changed since: say what is different now, in the coach's words and without revision numbers." if e["read"] != e["revision"] else ""
+        return (f"[Asked from the app about the update \"{e['title']}\": event {e['id']} revision {e['revision']}{match}.{newer} "
+                "Read it by its event_id with the tool that reads updates, and say what the source says and what is your own view.]")
     refs = "; ".join(f"{r['kind']} \"{r['title']}\" = {r['item']} v{r['version']}" for r in shared.get("refs") or [])
     match = f"; match {shared['match_id']}" if shared.get("match_id") else ""
     view = dict(shared.get("view") or {})

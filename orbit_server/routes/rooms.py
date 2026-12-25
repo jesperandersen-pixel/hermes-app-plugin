@@ -805,7 +805,7 @@ def _finding(request: Request, auth, staff_id: str) -> Find:
     if "find" not in request.app.state.settings.features:
         raise not_found()
     _staff_of(request, auth, staff_id)
-    return Find(request.app.state.db, rooms.decisions)
+    return rooms.intelligence._find
 
 
 @router.get("/staffs/{staff_id}/find", tags=["find"],
@@ -868,3 +868,44 @@ async def list_add(staff_id: str, list_id: str, kind: str, ref: str, request: Re
 @router.delete("/staffs/{staff_id}/watchlists/{list_id}/{kind}/{ref}", tags=["find"], summary="Take something out of my watchlist")
 async def list_remove(staff_id: str, list_id: str, kind: str, ref: str, request: Request, auth: Auth) -> dict:
     return _finding(request, auth, staff_id).in_list(staff_id, auth.user_id, list_id, kind, ref, False)
+
+
+# ---- what has changed in the league (feature "intelligence")
+
+
+def _knowing(request: Request, auth, staff_id: str):
+    rooms = _deciding(request)
+    if not rooms.knowing:
+        raise not_found()
+    _staff_of(request, auth, staff_id)
+    return rooms.intelligence
+
+
+@router.get("/staffs/{staff_id}/intelligence", tags=["intelligence"],
+            summary="What has changed: around one game, in the league, or about those in my own watchlists")
+def intelligence(staff_id: str, request: Request, auth: Auth, scope: Literal["game", "league", "following"] = "league",
+                 game_id: str | None = None, team: Annotated[str | None, Query(max_length=100)] = None, list_id: str | None = None,
+                 cursor: Annotated[str | None, Query(max_length=1000)] = None) -> dict:
+    return _knowing(request, auth, staff_id).feed(staff_id, auth.user_id, scope, game_id=game_id, team=team, list_id=list_id, cursor=cursor)
+
+
+@router.get("/staffs/{staff_id}/intelligence/{event_id}", tags=["intelligence"],
+            summary="One update as it is now, with its evidence, sources and earlier revisions")
+def intelligence_event(staff_id: str, event_id: str, request: Request, auth: Auth, game_id: str | None = None) -> dict:
+    return _knowing(request, auth, staff_id).event(staff_id, auth.user_id, event_id, game_id)
+
+
+class SeenThrough(BaseModel):
+    seen_through: str = Field(max_length=40)
+    game_id: str | None = Field(default=None, max_length=100)
+
+
+@router.put("/staffs/{staff_id}/intelligence-seen", tags=["intelligence"], summary="How far I have looked; it never goes back")
+def intelligence_seen(staff_id: str, body: SeenThrough, request: Request, auth: Auth) -> dict:
+    return {"seen_through": _knowing(request, auth, staff_id).look(staff_id, auth.user_id, body.seen_through, body.game_id)}
+
+
+@router.put("/staffs/{staff_id}/intelligence-notify", tags=["intelligence"],
+            summary="Be told, or not, when a verified change touches what the staff has decided")
+def intelligence_notify(staff_id: str, body: Notify, request: Request, auth: Auth) -> dict:
+    return {"notify": _knowing(request, auth, staff_id).want(staff_id, auth.user_id, body.enabled)}

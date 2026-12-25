@@ -53,9 +53,9 @@ def _season_of(day: str | None) -> str | None:
 
 
 class Find:
-    def __init__(self, db: Database, decisions: Decisions):
+    def __init__(self, db: Database, decisions: Decisions, league=None):
         self._db = db
-        self._decisions = decisions
+        self._decisions, self._league = decisions, league
 
     @property
     def _library(self) -> Library:
@@ -67,7 +67,7 @@ class Find:
 
     def everything(self, staff_id: str, user_id: str) -> dict:
         found = self._things(staff_id)
-        return {k: found[k] for k in ("players", "clubs", "games")} | {"observations": self._observations(staff_id, user_id, found)}
+        return {k: found[k] for k in ("players", "clubs", "games", *(("league",) if self._league else ()))} | {"observations": self._observations(staff_id, user_id, found)}
 
     def _things(self, staff_id: str) -> dict:
         library, games = self._library, self._decisions.games(staff_id)
@@ -140,9 +140,34 @@ class Find:
         return {
             "players": sorted(players, key=lambda p: (plain(p["name"]), p["id"])),
             "clubs": sorted(clubs.values(), key=lambda c: plain(c["name"])),
+            "league": self._public(staff_id, {p["id"] for p in players}, clubs),
             "games": [{"id": g["id"], "ids": g["ids"], "club": slug(g["opponent"]) if g.get("opponent") else None,
                        "season": _season_of(g["starts_at"])} for g in reversed(games)],
         }
+
+    def _public(self, staff_id: str, players: set[str], clubs: dict[str, dict]) -> dict:
+        """Clubs and players of the league that no scout has yet, by their
+        official ids: enough to find and follow, and nothing more is said."""
+        known = self._league.known(staff_id) if self._league else {"clubs": [], "players": [], "season": None}
+        at = {i: c for c in clubs.values() for i in c["ids"]}
+        name = {}
+        for c in known["clubs"]:
+            mine = at.get(c["id"]) or clubs.get(slug(c["name"]))
+            name[c["id"]] = {"id": mine["id"] if mine else slug(c["name"]), "name": mine["name"] if mine else c["name"], "scouted": mine is not None}
+        return {"clubs": [{"id": c["id"], "ids": [c["id"], i], "name": c["name"], "games": [], "players": 0} for i, c in name.items() if not c["scouted"]],
+                "players": [{"id": p["id"], "version": 0, "name": p["name"], "aliases": [], "people": [p["id"]], "number": p["number"], "position": None, "season": known["season"],
+                             "club": {k: name[p["club_id"]][k] for k in ("id", "name")} if p["club_id"] in name else None, "report": None, "stats": None, "as_of": None,
+                             "source": None} for p in known["players"] if p["id"] not in players]}
+
+    def club_ids(self, staff_id: str) -> dict[str, list[str]]:
+        """Every id a club is known by, by the one it is saved with."""
+        things = self._things(staff_id)
+        known = self._league.known(staff_id)["clubs"] if self._league else []
+        out = {c["id"]: list(c["ids"]) for c in [*things["clubs"], *things["league"]["clubs"]]}
+        for c in known:
+            if c["id"] not in out.get(slug(c["name"]), [c["id"]]):
+                out[slug(c["name"])].append(c["id"])
+        return out
 
     def _stats(self, staff_id: str, items: list[dict]) -> dict[str, list[dict]]:
         """Each player's statistics by the player's id, the newest season first."""
@@ -189,13 +214,13 @@ class Find:
     def _match(self, things: dict, kind: str, ref: str) -> tuple[str, str, set] | None:
         """(the id it has now, its words, every id it is known by)."""
         if kind == "player":
-            p = next((p for p in things["players"] if p["id"] == ref), None)
+            p = next((p for p in [*things["players"], *things["league"]["players"]] if p["id"] == ref), None)
             if p is None:
                 return None
             who = " ".join(x for x in (f"#{p['number']}" if p["number"] else None, p["name"]) if x)
             return p["id"], " · ".join(x for x in (who, (p["club"] or {}).get("name"), p["season"]) if x), {p["id"]}
         if kind == "club":
-            c = next((c for c in things["clubs"] if ref in c["ids"]), None)
+            c = next((c for c in [*things["clubs"], *things["league"]["clubs"]] if ref in c["ids"]), None)
             return (c["id"], c["name"], set(c["ids"])) if c else None
         g = next((g for g in things["games"] if ref in g["ids"]), None)
         if g is None:

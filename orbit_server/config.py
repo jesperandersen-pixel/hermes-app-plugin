@@ -101,6 +101,8 @@ class Settings:
     # The staff library: one folder per staff, readable by other profiles
     # as a Hermes skills folder (skills.external_dirs).
     library_dir: Path | None = None
+    # Feature "intelligence": the file of the package that knows the sport.
+    intelligence_provider: Path | None = None
     # Feature "decisions": how long a discussion between coaches is quiet
     # before the agent reads it, and how long a person's dialogue with the
     # agent stays open without a word.

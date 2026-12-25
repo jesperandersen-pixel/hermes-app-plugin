@@ -15,6 +15,7 @@ from .chat import ChatService
 from .config import Settings
 from .db import Database
 from .errors import install_error_handlers
+from .intelligence import KIND
 from .plan import PlanChecks
 from .push import ApnsProvider, LogPushProvider, PushProvider, PushQueue, RelayPushProvider
 from .routes import accounts, agent, approvals, chat, rooms as room_routes
@@ -66,7 +67,7 @@ def create_app(
     rooms.recover()
     inbox.rooms = rooms
     rooms.alerts.push = push
-    push.allowed = rooms.alerts.allowed
+    push.allowed = lambda row: rooms.alerts.allowed(row) and (row["kind"] != KIND or rooms.knowing and rooms.intelligence.allowed(row))
     rooms.plans.recover()
     plan_checks = PlanChecks(rooms.plans, rooms._agent, settings.agent_timeout_seconds)
     season_runner = SeasonRunner(rooms.decisions.season, registry, settings.rooms_agent or settings.default_agent)
@@ -93,6 +94,8 @@ def create_app(
         rooms.resume()
         if rooms.alerting:
             rooms.alerts.resume()
+        if not rooms.knowing:
+            rooms.intelligence.off()  # switched off: what waited is not sent
         if "season" in settings.features:
             season_runner.resume()
         yield

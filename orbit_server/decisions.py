@@ -544,7 +544,7 @@ def source_card(db: Database, message) -> dict:
         if message is None:
             break
         shared = json.loads(message["shared"]) if message["shared"] else {}
-        if shared.get("refs"):
+        if shared.get("refs") or shared.get("event"):
             return shared
         message = db.one("SELECT * FROM room_messages WHERE id = ?", (message["reply_to"],)) if message["reply_to"] else None
     return {}
