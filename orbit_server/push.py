@@ -62,12 +62,24 @@ class PushQueue:
 
     def enqueue(self, user_id: str, kind: str, title: str, body: str, payload: dict | None = None) -> str:
         notification_id = new_id()
+        title = self._team(title, payload)
         self._db.execute(
             "INSERT INTO push_queue (id, user_id, kind, title, body, payload, status, created_at)"
             " VALUES (?, ?, ?, ?, ?, ?, 'queued', ?)",
             (notification_id, user_id, kind, title, body, json.dumps(payload or {}), now_iso()),
         )
         return notification_id
+
+    def _team(self, title: str, payload: dict | None) -> str:
+        """With APP_PUSH_TEAM_NAME on, a notification about a staff has the
+        staff's own name as its title, so a phone in several teams shows which
+        one it is about. Off by default: the title is as the sender wrote it."""
+        import os
+        staff = (payload or {}).get("staff_id")
+        if not staff or os.environ.get("APP_PUSH_TEAM_NAME", "").strip().lower() not in ("1", "true", "yes", "on"):
+            return title
+        row = self._db.one("SELECT name FROM staffs WHERE id = ?", (staff,))
+        return row["name"] if row and row["name"] and row["name"] != staff else title
 
     async def dispatch_pending(self) -> int:
         """Send everything queued. Returns how many were sent."""

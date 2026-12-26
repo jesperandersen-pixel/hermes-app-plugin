@@ -174,7 +174,9 @@ def read_decisions(args: dict, **_) -> str:
                              for x in (_for_agent(d),)][:30],
         "dismissed_proposals": some("dismissed"),
         "games": [{k: g[k] for k in ("id", "opponent", "starts_at", "home", "past")} | {"has_scout": bool(g["report"])}
-                  | {k: g[k] for k in ("status", "next", "score", "conflict") if g.get(k)} for g in games],
+                  | {k: g[k] for k in ("status", "next", "score", "conflict") if g.get(k)}
+                  | ({"venue": g["venue"], "competition": g["competition"], "competition_rules": g["rules"]}
+                     if g.get("rules") else {}) for g in games],
     })
 
 

@@ -30,6 +30,7 @@ from pathlib import Path
 from .agents import AgentError, AgentRequest, TextDelta, TextReplace, ToolProgress
 from .db import Database, new_id, now_iso
 from .decisions import CARD_ONLY, Decisions, _clean, _same
+from .rules import conflict
 from .errors import ApiError, not_found
 from .library import LibraryError
 
@@ -168,13 +169,16 @@ class Plans:
                 players = [{"id": row["subject_id"], "number": None, "name": row["subject_label"]}]
             basis = json.loads(p["basis"]) if p["basis"] else None
             return {"decision": d, "section": p["section"], "players": players, "for_players": bool(p["for_players"]),
-                    "mark": p["mark"], "basis": basis}
+                    "mark": p["mark"], "basis": basis} | (
+                {"rule_note": conflict(d["text"], game["rules"], side=d["side"], section=p["section"], players=len(players),
+                                       competition=game.get("competition"))} if game.get("rules") else {})
 
         def items(rows):
             return [item(r, d) for r, d in zip(rows, self.decisions._dicts(staff_id, rows))]
 
         return {"game_id": game["id"], "revision": revision, "past": game["past"], "items": items(plan),
-                "follow_up": items(after), "editions": self.editions(staff_id, game)}
+                "follow_up": items(after), "editions": self.editions(staff_id, game)} | (
+            {k: game[k] for k in ("competition", "rules", "rules_line")} if game.get("rules") else {})
 
     def tick(self, staff_id: str) -> int:
         """Grows when any of the staff's plans does: tells an open phone to
@@ -557,6 +561,10 @@ class Plans:
             if section not in SECTIONS:
                 raise ApiError(422, "validation_error", f"section is one of {', '.join(SECTIONS)}")
             first, _, more = self._who(staff_id, game, s.get("player_ids"), None)
+            against = conflict(text, game.get("rules"), side=SECTIONS[section], section=section,
+                               players=len(more) + bool(first), competition=game.get("competition"))
+            if against:
+                raise ApiError(422, "rule_conflict", against + " Suggest something the rules allow, or nothing.")
             here = {i["decision"]["id"]: i for i in self.read(staff_id, game["id"])["items"]}
             replaces = s.get("replaces") or None
             if replaces and replaces not in here:
@@ -613,10 +621,14 @@ class Plans:
                    "player_ids": [p["id"] for p in i["players"] if p["id"]], "also_for_players_pdf": i["for_players"]}
             if d["review"]:
                 out["waiting_for_staff_review"] = {k: d["review"][k] for k in ("question", "reason")}
+            if i.get("rule_note"):
+                out["against_competition_rules"] = i["rule_note"]
             return out
 
         out = {"game": {k: game[k] for k in ("id", "opponent", "starts_at", "home", "venue", "past")},
                "plan_revision": plan["revision"], "plan": [line(n, i) for n, i in enumerate(plan["items"], 1)]}
+        if game.get("rules"):
+            out["competition_rules"] = {"competition": game["competition"]} | game["rules"]
         if self.principles is not None:  # what the team has adopted, to tell an exception from a mistake
             out["team_principles_adopted"] = self.principles(staff_id)
         if plan["follow_up"]:
@@ -661,6 +673,9 @@ based_on, so the coach sees them. Facts from the scout go in evidence. A point c
 - Use only the scout below (or staff_library_read for its exact versions). Never invent film, a hand, an injury, a \
 coverage or an agreement. If no film was reviewed, box scores say nothing about where or how. If the scout is null, \
 check only that the plan holds together.
+- competition_rules, when there, are the organiser's rules for this game: how many play, whether a zone is \
+allowed, fouls and timeouts. An instruction marked against_competition_rules cannot be played as written: that is \
+the one thing, before anything else. Never suggest what the rules do not allow, and count players as they do.
 - team_principles_adopted, when there, is how the team plays. An instruction that departs from one is an exception the \
 coaches may want: name the principle and ask if it is meant. It is never a reason to change the plan by itself.
 - Respect what the coaches chose. A suggestion changes one instruction (replaces: its id) or adds one; never put a \

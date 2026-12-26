@@ -349,6 +349,17 @@ CREATE TABLE IF NOT EXISTS staff_fixtures (
     PRIMARY KEY (staff_id, competition_id, id)
 );
 
+-- The rules of a competition a staff plays in, as its organiser gives them
+-- (season.py, rules.py). Without a row a game has no rules of its own.
+CREATE TABLE IF NOT EXISTS staff_competitions (
+    staff_id       TEXT NOT NULL REFERENCES staffs(id),
+    competition_id TEXT NOT NULL,
+    name           TEXT NOT NULL,
+    rules          TEXT,
+    updated_at     TEXT NOT NULL,
+    PRIMARY KEY (staff_id, competition_id)
+);
+
 -- How far the scout of a game is, as the job last said.
 CREATE TABLE IF NOT EXISTS staff_scouts (
     staff_id    TEXT NOT NULL REFERENCES staffs(id),

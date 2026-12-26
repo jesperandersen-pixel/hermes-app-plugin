@@ -28,6 +28,7 @@ from zoneinfo import ZoneInfo
 from .db import Database, new_id, now_iso
 from .errors import ApiError, not_found
 from .library import Library, LibraryError
+from .rules import conflict, label
 from .season import Season
 
 SIDES = ("offense", "defense", "other")
@@ -67,14 +68,19 @@ class Decisions:
         """The staff's games, earliest first: the official ones when a season
         is kept, those with a published report, and those a coach wrote down.
         They are one game, with every id, when the official id says so."""
-        scouts = self.season.scouts(staff_id)
+        scouts, played_in = self.season.scouts(staff_id), self.season.competitions(staff_id)
+
+        def its(f) -> dict:  # only for a competition with rules of its own; other games are as before
+            c = played_in.get(f["competition_id"])
+            return {"competition": c["name"], "rules": c["rules"], "rules_line": label(c["rules"])} if c and c["rules"] else {}
+
         found: list[dict] = [{
             "id": f["id"], "ids": [f["id"]], "opponent": f["opponent"], "starts_at": f["starts_at"],
             "home": bool(f["home"]), "venue": f["venue"], "report": None, "official": True, "status": f["status"],
             "opponent_id": f["opponent_id"], "source_url": f["source_url"],
             "score": {"for": f["score_for"], "against": f["score_against"]} if f["score_for"] is not None else None,
             "conflict": json.loads(f["conflict"]) if f["conflict"] else None, "scout": scouts.get(f["id"]),
-        } for f in self.season.fixtures(staff_id)]
+        } | its(f) for f in self.season.fixtures(staff_id)]
         official = {g["id"]: g for g in found}
         for item in self._library.items(staff_id) if self._library else []:
             if item["kind"] != "report":
@@ -309,6 +315,10 @@ class Decisions:
         game = self.game(staff_id, game_id)
         if game is None:
             raise ApiError(422, "game_required", "Say which game: one of the staff's games")
+        against = conflict(text, game.get("rules"), side=side, competition=game.get("competition"))
+        if against:
+            raise ApiError(422, "rule_conflict", against + " Nothing was proposed. Tell the coach that in one sentence; "
+                           "do not propose it in other words.")
         if not subject_id and subject_label:
             number = re.search(r"#\s*(\d+)", subject_label)
             same = [p for p in self.players(staff_id, game) if number and p["number"] == number.group(1)]

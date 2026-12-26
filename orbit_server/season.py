@@ -52,6 +52,11 @@ class Season:
         return {k: row[k] for k in ("season", "competition_id", "competition", "source", "source_url", "checked_at",
                                     "problem", "problem_at")} if row else None
 
+    def competitions(self, staff_id: str) -> dict[str, dict]:
+        """The competitions that have rules of their own, by id."""
+        return {r["competition_id"]: {"name": r["name"], "rules": json.loads(r["rules"]) if r["rules"] else None}
+                for r in self._db.all("SELECT * FROM staff_competitions WHERE staff_id = ?", (staff_id,))}
+
     def fixtures(self, staff_id: str) -> list:
         return self._db.all("SELECT * FROM staff_fixtures WHERE staff_id = ?", (staff_id,))
 
@@ -89,14 +94,21 @@ class Season:
     # ---- the job writes
 
     def sync(self, staff_id: str, *, season: str, competition_id: str, competition: str, source: str,
-             source_url: str | None, fixtures: list[dict], job: str | None = None) -> list[dict]:
+             source_url: str | None, fixtures: list[dict], job: str | None = None,
+             rules: dict | None = None) -> list[dict]:
         """The official fixtures as the source has them now: {id, opponent,
         opponent_id, home, venue, starts_at, status, score}. Returns the
         changes to games that were already known; the first time there are
         none, it is just the schedule. `job` is the name of the agent's own
-        task that calls this, so a coach can have it run at once."""
+        task that calls this, so a coach can have it run at once. `rules` are
+        this competition's own (rules.py); without them it has none."""
         found, now = [], now_iso()
         with self._db.transaction():
+            if rules is not None:
+                self._db.execute(
+                    "INSERT INTO staff_competitions (staff_id, competition_id, name, rules, updated_at) VALUES (?, ?, ?, ?, ?)"
+                    " ON CONFLICT (staff_id, competition_id) DO UPDATE SET name = excluded.name, rules = excluded.rules,"
+                    " updated_at = excluded.updated_at", (staff_id, competition_id, competition, json.dumps(rules), now))
             for f in fixtures:
                 if f["status"] not in STATUSES:
                     raise ValueError(f"unknown status {f['status']}")
