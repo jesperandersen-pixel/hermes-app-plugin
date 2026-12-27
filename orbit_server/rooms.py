@@ -219,15 +219,32 @@ class RoomService:
             )
             self._db.execute("UPDATE users SET scope = 'rooms' WHERE id = ? AND role != 'admin'", (user_id,))
 
-    def remove_member(self, staff_id: str, user_id: str) -> None:
+    def remove_member(self, staff_id: str, user_id: str) -> bool:
         """Out of the staff: their open streams end at once and every later
-        call about the staff's rooms is answered as if they did not exist."""
+        call about the staff's rooms is answered as if they did not exist.
+        True when that was their last staff here and their phones went too."""
         self._db.execute(
             "UPDATE staff_members SET removed_at = ? WHERE staff_id = ? AND user_id = ? AND removed_at IS NULL",
             (now_iso(), staff_id, user_id),
         )
         for room in self._db.all("SELECT id FROM rooms WHERE staff_id = ?", (staff_id,)):
             self._changed(room["id"])
+        return self._close_out(user_id)
+
+    def _close_out(self, user_id: str) -> bool:
+        """A person who is only here as a staff member and is in no staff any
+        more has nothing left to reach: their phones are removed, so the
+        access goes with the last membership. Someone still in another staff
+        keeps every phone."""
+        user = self._db.one("SELECT scope FROM users WHERE id = ?", (user_id,))
+        if user is None or user["scope"] != "rooms":
+            return False
+        if self._db.one("SELECT 1 FROM staff_members WHERE user_id = ? AND removed_at IS NULL", (user_id,)):
+            return False
+        self._db.execute(
+            "UPDATE devices SET revoked_at = ?, push_token = NULL WHERE user_id = ? AND revoked_at IS NULL",
+            (now_iso(), user_id))
+        return True
 
     def add_room(self, staff_id: str, title: str, match_id: str | None = None) -> str:
         if self._db.one("SELECT 1 FROM staffs WHERE id = ?", (staff_id,)) is None:

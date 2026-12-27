@@ -360,7 +360,7 @@ def main(argv: list[str] | None = None) -> None:
     pair.add_argument("--role", default="staff", choices=("coach", "staff"))
     sub.add_parser("tidy", help="remove the tunnel access of phones that can no longer use it")
     sub.add_parser("members", help="list the staffs, their members and rooms")
-    remove = sub.add_parser("member-remove", help="take a member out of a staff; their phones lose the rooms")
+    remove = sub.add_parser("member-remove", help="take a member out of a staff; out of their last staff, their phones are removed too")
     remove.add_argument("--staff", required=True)
     remove.add_argument("--member", required=True)
     room = sub.add_parser("room-add", help="a new room for a staff")
@@ -434,8 +434,16 @@ def main(argv: list[str] | None = None) -> None:
                 (args.staff, args.member))
             if person is None:
                 raise SystemExit("No such member in that staff")
-            rooms.remove_member(args.staff, person)
-            print("removed")
+            if rooms.remove_member(args.staff, person):
+                # Their last staff here: the phones are removed, and so is
+                # the tunnel access they came in by.
+                _load_app_settings(home)
+                vpn = _vpn()
+                if vpn is not None:
+                    tidy_peers(db, vpn, own_port(home))
+                print("removed, and their phones with it")
+            else:
+                print("removed")
         elif args.command == "room-add":
             rooms.add_staff(args.staff, args.staff)
             print(rooms.add_room(args.staff, args.title, args.match))
