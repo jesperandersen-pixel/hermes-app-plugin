@@ -199,7 +199,7 @@ def own_port(home: Path) -> int | None:
 def pairing_link(home: Path | None = None, name: str = "", vpn=None, member: dict | None = None) -> str:
     """A new pairing link for the owner's phone, with its own tunnel to this
     Hermes: `orbit://pair?v=1&kind=hermes&...`. A secret until it is used."""
-    from urllib.parse import urlencode
+    from urllib.parse import quote, urlencode
 
     _load_app_settings(home or hermes_home())
     vpn = vpn or _vpn()
@@ -221,7 +221,8 @@ def pairing_link(home: Path | None = None, name: str = "", vpn=None, member: dic
     }
     if name:
         query["name"] = name
-    return "orbit://pair?" + urlencode(query)
+    # A space in the name as %20: an app from before 0.19.2's kit shows a "+" as it is.
+    return "orbit://pair?" + urlencode(query, quote_via=quote)
 
 
 PEER_PREFIX = "phone-"
