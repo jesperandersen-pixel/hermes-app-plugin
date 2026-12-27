@@ -424,6 +424,22 @@ CREATE TABLE IF NOT EXISTS staff_alerts_on (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (staff_id, user_id)
 );
+-- The same for a finished answer in my own room with the agent (rooms.py,
+-- 0.20.0), and how far I have had each room on screen.
+CREATE TABLE IF NOT EXISTS staff_replies_on (
+    staff_id   TEXT NOT NULL REFERENCES staffs(id),
+    user_id    TEXT NOT NULL REFERENCES users(id),
+    enabled    INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (staff_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS room_seen (
+    room_id    TEXT NOT NULL REFERENCES rooms(id),
+    user_id    TEXT NOT NULL REFERENCES users(id),
+    rev        INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (room_id, user_id)
+);
 CREATE TABLE IF NOT EXISTS staff_alerts (
     decision_id TEXT NOT NULL REFERENCES staff_decisions(id),
     status      TEXT NOT NULL CHECK (status IN ('active', 'withdrawn')),

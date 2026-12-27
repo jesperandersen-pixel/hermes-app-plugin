@@ -53,6 +53,7 @@ async def capabilities(request: Request, auth: Auth) -> dict:
     out = {"version": __version__, "features": features, "scope": auth.user["scope"]}
     if "rooms" in features:
         out["stop"] = True  # POST /rooms/{id}/stop (0.16.0)
+        out["reply_alerts"] = True  # my own answers, told to my phones (0.20.0)
     if "files" in features:  # the rules the server holds an upload to
         out["files"] = {"types": list(ROOM_FILE_TYPES), "max_bytes": settings.max_attachment_bytes,
                         "max_message_bytes": MAX_SENT_BYTES, "max_count": settings.max_attachments_per_message}
@@ -170,6 +171,29 @@ async def room_events(
 class StopReply(BaseModel):
     # The reply being written, so that a late tap never stops the next one.
     message_id: str = Field(min_length=1, max_length=100)
+
+
+class SeenRev(BaseModel):
+    rev: int = Field(ge=0)
+
+
+@router.put("/rooms/{room_id}/seen", summary="How far I have had this room on my screen; it never goes back")
+async def room_seen(room_id: str, body: SeenRev, request: Request, auth: Auth) -> dict:
+    rooms = _rooms(request)
+    rooms.room_for(auth.user_id, room_id)
+    return {"seen": rooms.seen(room_id, auth.user_id, body.rev)}
+
+
+@router.get("/staffs/{staff_id}/reply-alerts", tags=["alerts"],
+            summary="Whether my phones are told when my own answer from the agent is ready")
+async def reply_alerts(staff_id: str, request: Request, auth: Auth) -> dict:
+    return {"reply_alerts": _rooms(request).replies_wanted(_staff_of(request, auth, staff_id), auth.user_id)}
+
+
+@router.put("/staffs/{staff_id}/reply-alerts", tags=["alerts"],
+            summary="Be told, or not, when my own answer is ready and I am not looking at it")
+async def set_reply_alerts(staff_id: str, body: Notify, request: Request, auth: Auth) -> dict:
+    return {"reply_alerts": _rooms(request).want_replies(_staff_of(request, auth, staff_id), auth.user_id, body.enabled)}
 
 
 @router.post("/rooms/{room_id}/stop", status_code=204, summary="Stop the reply being written to me, in Hermes too")

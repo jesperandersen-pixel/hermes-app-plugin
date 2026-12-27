@@ -67,7 +67,8 @@ def create_app(
     rooms.recover()
     inbox.rooms = rooms
     rooms.alerts.push = push
-    push.allowed = lambda row: rooms.alerts.allowed(row) and (row["kind"] != KIND or rooms.knowing and rooms.intelligence.allowed(row))
+    rooms.push = push
+    push.allowed = lambda row: rooms.alerts.allowed(row) and rooms.reply_allowed(row) and (row["kind"] != KIND or rooms.knowing and rooms.intelligence.allowed(row))
     rooms.plans.recover()
     plan_checks = PlanChecks(rooms.plans, rooms._agent, settings.agent_timeout_seconds)
     season_runner = SeasonRunner(rooms.decisions.season, registry, settings.rooms_agent or settings.default_agent)

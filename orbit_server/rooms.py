@@ -66,6 +66,11 @@ from .plan import Plans
 
 log = logging.getLogger("orbit.rooms")
 
+# A finished answer in a person's own room is told to their phones unless
+# the app says within this long that it is on their screen.
+REPLY_KIND = "room_reply"
+REPLY_GRACE = 4.0
+
 CHAT_PREFIX = "room-"
 CONTEXT_LIMIT = 40  # messages given as context at most
 MAX_TEXT = 20_000
@@ -102,6 +107,9 @@ class RoomService:
         self._timers: dict[str, asyncio.Task] = {}
         self._writing: dict[str, tuple[str, str, asyncio.Task]] = {}  # room -> (reply, who asked, its turn)
         self._stopped: set[str] = set()  # replies whose person pressed stop
+        self.push = None  # the queue for notifications (app.py)
+        self.reply_grace = REPLY_GRACE
+        self._telling: set[asyncio.Task] = set()
         self.decisions = Decisions(db, settings.library_dir if "library" in settings.features else None,
                                    settings.task_timezone)
         self.plans = Plans(db, self.decisions, settings.data_dir)
@@ -905,6 +913,95 @@ class RoomService:
                                  (now_iso(), room_id, sender["id"]))
             self._attach(room_id, reply_id)
             self._changed(room_id)
+            self._answered(room, reply_id, status)
+
+    # ---- telling a person that their own answer is ready
+
+    def replies_wanted(self, staff_id: str, user_id: str) -> bool:
+        return bool(self._db.scalar("SELECT enabled FROM staff_replies_on WHERE staff_id = ? AND user_id = ?",
+                                    (staff_id, user_id)))
+
+    def want_replies(self, staff_id: str, user_id: str, enabled: bool) -> bool:
+        self._db.execute("INSERT INTO staff_replies_on (staff_id, user_id, enabled, updated_at) VALUES (?, ?, ?, ?)"
+                         " ON CONFLICT (staff_id, user_id) DO UPDATE SET enabled = excluded.enabled,"
+                         " updated_at = excluded.updated_at", (staff_id, user_id, int(enabled), now_iso()))
+        return enabled
+
+    def seen(self, room_id: str, user_id: str, rev: int | None = None) -> int:
+        """How far the person has had the room on their screen. The app says
+        so only while it shows the room; an open stream says nothing."""
+        if rev is not None:
+            newest = self._db.scalar("SELECT MAX(rev) FROM room_messages WHERE room_id = ?", (room_id,)) or 0
+            self._db.execute("INSERT INTO room_seen (room_id, user_id, rev, updated_at) VALUES (?, ?, ?, ?)"
+                             " ON CONFLICT (room_id, user_id) DO UPDATE SET rev = MAX(rev, excluded.rev),"
+                             " updated_at = excluded.updated_at", (room_id, user_id, min(rev, newest), now_iso()))
+        return self._db.scalar("SELECT rev FROM room_seen WHERE room_id = ? AND user_id = ?", (room_id, user_id)) or 0
+
+    def _answered(self, room, reply_id: str, status: str) -> None:
+        """Only a person's own room, only a finished answer, only if asked for."""
+        user_id = room["member_id"]
+        if user_id is None or self.push is None:
+            return
+        if status != "complete":
+            log.info("room reply push: not told (%s) reply=%s", status, reply_id)
+            return
+        if not self.replies_wanted(room["staff_id"], user_id):
+            log.info("room reply push: not told (off) reply=%s", reply_id)
+            return
+        log.info("room reply push: waiting to see if it is on screen reply=%s", reply_id)
+        task = asyncio.create_task(self._tell(room["id"], room["staff_id"], user_id, reply_id))
+        self._telling.add(task)
+        task.add_done_callback(self._telling.discard)
+
+    def _reply_stands(self, staff_id: str, room_id: str, user_id: str, reply_id: str) -> str | None:
+        """Why the person is not to be told, asked when it is queued and again
+        when it is sent."""
+        if self._db.one("SELECT 1 FROM staff_members m JOIN users u ON u.id = m.user_id JOIN rooms r ON r.id = ?"
+                        " WHERE m.staff_id = ? AND m.user_id = ? AND m.removed_at IS NULL AND u.disabled_at IS NULL"
+                        " AND r.staff_id = m.staff_id AND r.member_id = m.user_id", (room_id, staff_id, user_id)) is None:
+            return "no_access"
+        if not self.replies_wanted(staff_id, user_id):
+            return "off"
+        reply = self._db.one("SELECT rev, status FROM room_messages WHERE id = ? AND room_id = ?", (reply_id, room_id))
+        if reply is None or reply["status"] != "complete":
+            return "gone"
+        if self.seen(room_id, user_id) >= reply["rev"]:
+            return "seen"
+        return None
+
+    async def _tell(self, room_id: str, staff_id: str, user_id: str, reply_id: str) -> None:
+        await asyncio.sleep(self.reply_grace)
+        payload = {"staff_id": staff_id, "room_id": room_id, "message_id": reply_id}
+        if self._db.one("SELECT 1 FROM push_queue WHERE kind = ? AND user_id = ? AND payload = ?",
+                        (REPLY_KIND, user_id, json.dumps(payload))):
+            return  # once for an answer
+        why = self._reply_stands(staff_id, room_id, user_id, reply_id)
+        if why is None and not self._db.one("SELECT 1 FROM devices WHERE user_id = ? AND revoked_at IS NULL"
+                                            " AND push_token IS NOT NULL", (user_id,)):
+            why = "no_phone"
+        title = self._db.scalar("SELECT name FROM staffs WHERE id = ?", (staff_id,)) or staff_id
+        queued = self.push.enqueue(user_id, REPLY_KIND, title, "Your answer is ready.", payload)
+        if why:
+            self._db.execute("UPDATE push_queue SET status = 'failed', last_error = ? WHERE id = ?", (why, queued))
+            log.info("room reply push: not told (%s) reply=%s", why, reply_id)
+            return
+        log.info("room reply push: queued reply=%s", reply_id)
+        sent = await self.push.dispatch_pending()
+        log.info("room reply push: sent=%s reply=%s", sent, reply_id)
+
+    def reply_allowed(self, row) -> bool:
+        """Asked again when it goes out: read, turned off or out of the staff
+        in the meantime is nothing to tell."""
+        if row["kind"] != REPLY_KIND:
+            return True
+        about = json.loads(row["payload"])
+        return self._reply_stands(about.get("staff_id"), about.get("room_id"), row["user_id"], about.get("message_id")) is None
+
+    async def shutdown_replies(self) -> None:
+        waiting = list(self._telling)
+        for task in waiting:
+            task.cancel()
+        await asyncio.gather(*waiting, return_exceptions=True)
 
     def _files(self, message_id: str) -> list[AgentAttachment]:
         return [AgentAttachment(
@@ -930,6 +1027,7 @@ class RoomService:
             raise AgentError(exc.code, exc.message) from None
 
     async def shutdown(self) -> None:
+        await self.shutdown_replies()
         workers = list(self._workers.values()) + list(self._timers.values())
         for worker in workers:
             worker.cancel()

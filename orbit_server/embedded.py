@@ -236,15 +236,24 @@ def peer_id(code: str) -> str:
     return PEER_PREFIX + hash_secret(normalize_pairing_code(code))[:24]
 
 
+# How long a removed phone can still reach the app API to be told so.
+TOLD_DAYS = 7
+
+
 def tidy_peers(db: Database, vpn, port: int | None = None) -> list[str]:
     """Removes the tunnel access of phones that can no longer use it: a code
     that ran out or was replaced before anyone used it, a phone that was
-    removed, and accesses from before they were tied to their code. Returns
-    the removed ids. Runs when the app API starts, before each new pairing
+    removed long enough ago to have been told, and accesses from before they
+    were tied to their code. Returns the removed ids. Runs when the app API starts, before each new pairing
     code and when a phone is removed; never on a timer."""
     from .db import now_iso
 
     now = now_iso()
+    # A removed phone keeps the way in for a while, and nothing else: every
+    # question it asks is answered `unauthorized`, which is how the app
+    # learns that it is out and clears what it kept. Without the way in it
+    # could not tell being removed from the agent being down.
+    told = now_iso(-TOLD_DAYS * 86400)
     removed = []
     for peer in vpn.peers(port):
         pid = str(peer.get("id") or "")
@@ -254,7 +263,8 @@ def tidy_peers(db: Database, vpn, port: int | None = None) -> list[str]:
                       (pid[len(PEER_PREFIX):] + "%",)) if len(pid) == len(PEER_PREFIX) + 24 else None
         live = code is not None and (
             (code["used_at"] is None and code["expires_at"] > now)
-            or db.scalar("SELECT 1 FROM devices WHERE pairing_code_id = ? AND revoked_at IS NULL", (code["id"],))
+            or db.scalar("SELECT 1 FROM devices WHERE pairing_code_id = ? AND (revoked_at IS NULL OR revoked_at > ?)",
+                         (code["id"], told))
         )
         if not live and vpn.remove_peer(pid, port):
             removed.append(pid)
@@ -271,7 +281,8 @@ def _tidy(home: Path, vpn, port: int | None = None) -> None:
 
 class PluginVpn:
     """Stands in for the server's VPN in the app API: the plugin's own
-    entrance has the phones, and a removed phone loses its access at once."""
+    entrance has the phones. A removed phone is answered `unauthorized` from
+    that moment, and loses the way in once it has had time to hear it."""
 
     enabled = False
 
@@ -437,7 +448,7 @@ def main(argv: list[str] | None = None) -> None:
                 raise SystemExit("No such member in that staff")
             if rooms.remove_member(args.staff, person):
                 # Their last staff here: the phones are removed, and so is
-                # the tunnel access they came in by.
+                # the tunnel access they came in by, once they have been told.
                 _load_app_settings(home)
                 vpn = _vpn()
                 if vpn is not None:
